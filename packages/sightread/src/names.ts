@@ -117,16 +117,6 @@ export async function resolveNamesSettled(
 		),
 	];
 	if (!names.length) return requests.map(settle);
-	const queries = [
-		...new Set(
-			names.flatMap((given) => {
-				const name = qualified(given)?.[1] ?? given;
-				const [owner, ...rest] = name.split(".");
-				const last = name.split(".").at(-1)!;
-				return [...(qualified(given) ? [given] : []), name, last, last.slice(0, 3), ...(rest.length ? [owner] : [])];
-			}),
-		),
-	];
 	const qualifiedQueries = new Set(
 		names.flatMap((given) => {
 			const name = qualified(given)?.[1];
@@ -135,23 +125,46 @@ export async function resolveNamesSettled(
 			return [given, name, last, last.slice(0, 3)];
 		}),
 	);
-	const lookups = await client.batch(
-		queries.map((query) => ({ type: "lookup", query, limit: qualifiedQueries.has(query) ? 200 : 10 })),
+	const lookups = new Map<string, string[]>();
+	const lookUp = async (queries: string[]) => {
+		const wanted = [...new Set(queries)].filter((query) => !lookups.has(query));
+		if (!wanted.length) return;
+		const answers = await client.batch(
+			wanted.map((query) => ({ type: "lookup", query, limit: qualifiedQueries.has(query) ? 200 : 10 })),
+		);
+		for (const [index, query] of wanted.entries()) lookups.set(query, handlesIn(answers[index].value));
+	};
+	const hitsFor = (query: string) => lookups.get(query) ?? [];
+	const matches = (given: string) => {
+		const [file, name]: [string | undefined, string] = qualified(given) ?? [undefined, given];
+		const inFile = (handle: string) =>
+			file === undefined ||
+			fromHandle(paths?.toRepositoryHandle(handle) ?? handle)?.file === file ||
+			fromHandle(handle)?.file === file;
+		const handles = hitsFor(given).filter(inFile);
+		// A bare name stays ambiguous between a function and members named like it; `file#name` means the former.
+		const candidates = handles.filter(named(name));
+		return { file, name, inFile, handles, exact: file === undefined ? candidates : preferFullName(candidates, name) };
+	};
+	await lookUp(names);
+	const matched = new Map(names.map((given) => [given, matches(given)]));
+	// Only a name nothing matched needs what it's a member of, and names like it to suggest.
+	await lookUp(
+		[...matched.values()]
+			.filter(({ exact }) => !exact.length)
+			.flatMap(({ name }) => {
+				const parts = name.split(".");
+				const last = parts.at(-1)!;
+				return [name, last, last.slice(0, 3), ...(parts.length > 1 ? [parts[0]] : [])];
+			}),
 	);
-	const hitsFor = (query: string) => handlesIn(lookups[queries.indexOf(query)].value);
 	const resolved = new Map<string, string | Error>();
 	// Each name resolves on its own, together, so the graph checks for changes once for the lookups a re-export needs.
 	await Promise.all(
 		names.map(async (given) => {
-			const [file, name]: [string | undefined, string] = qualified(given) ?? [undefined, given];
-			const inFile = (handle: string) =>
-				file === undefined ||
-				fromHandle(paths?.toRepositoryHandle(handle) ?? handle)?.file === file ||
-				fromHandle(handle)?.file === file;
-			const handles = hitsFor(file === undefined ? name : given).filter(inFile);
-			// A bare name stays ambiguous between a function and members named like it; `file#name` means the former.
-			let exact = handles.filter(named(name));
-			if (file !== undefined) exact = preferFullName(exact, name);
+			const match = matched.get(given)!;
+			const { file, name, inFile, handles } = match;
+			let { exact } = match;
 			// `src/lib/index.ts#formatAmount` names what a barrel re-exports, perhaps renamed or through a namespace
 			// (`src/index.ts#Accordion.Root`): use its declaration.
 			let namespace: string | undefined;
