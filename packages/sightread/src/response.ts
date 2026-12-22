@@ -38,11 +38,17 @@ export interface Trace {
 	reached: GraphSymbol[];
 	truncated: boolean;
 	steps?: string[];
+	/** A path's end. */
+	target?: GraphSymbol;
+	/** What an end that names several symbols could be. */
+	candidates?: GraphSymbol[];
 }
 
 export interface Details {
 	type: "details";
-	nodes: Array<GraphSymbol & { dependedOnBy?: unknown[] }>;
+	nodes: Array<
+		GraphSymbol & Partial<Record<"calls" | "types" | "implementedBy" | "dependsOn" | "dependedOnBy", unknown[]>>
+	>;
 	/** Handles the graph has no node for. */
 	unknown: string[];
 }

@@ -7,6 +7,9 @@ import {
 	getTouchingPropertyName,
 	isCallExpression,
 	isConstructorDeclaration,
+	isExportAssignment,
+	isExportDeclaration,
+	isImportDeclaration,
 	isNewExpression,
 	isPropertyAccessExpression,
 	isQualifiedName,
@@ -31,6 +34,8 @@ import {
 
 export interface ReferenceIndex {
 	query(request: Record<string, unknown>, paths: PathMapper): Promise<GraphResult>;
+	/** Every use of the symbol `handle` names, imports and re-exports of it left out. */
+	uses(handle: string, paths: PathMapper): Promise<GraphNode[]>;
 	/**
 	 * Where what `file` exports as `name` is declared, project-relative, when it re-exports it from elsewhere; or
 	 * the module `name` is, for a namespace re-export such as `export * as Accordion from "./parts"`.
@@ -65,6 +70,8 @@ interface Found {
 	container?: Container;
 	call?: { line: number; col: number; endLine: number; endCol: number; arguments: Range[] };
 	inType?: true;
+	/** It's in an import or a re-export, which only names it. */
+	imported?: true;
 }
 
 interface Range {
@@ -110,6 +117,14 @@ function inType(reference: Node): boolean {
 	return !!node.parent && isTypeNode(node.parent);
 }
 
+// An import, `export { a }` or `export default a`, which passes a symbol on without using it.
+function onlyNames(reference: Node): boolean {
+	if (isExportAssignment(reference.parent!)) return true;
+	for (let node: Node | undefined = reference.parent; node && !isSourceFile(node); node = node.parent)
+		if (isImportDeclaration(node) || isExportDeclaration(node)) return true;
+	return false;
+}
+
 // The innermost declaration the graph has a node for that a reference sits in: a member, a function or a
 // variable holding one, or a top-level declaration. Imports, re-exports and module-level statements have none.
 function containerOf(
@@ -137,6 +152,14 @@ function containerOf(
 	return undefined;
 }
 
+// A found reference as a node of an answer.
+const nodeOf = (name: string, { container, imported: _imported, ...item }: Found): GraphNode => ({
+	handle: `${item.file}#reference:${item.line}:${item.col}:${item.endCol}`,
+	name,
+	...item,
+	...(container ? { in: container } : {}),
+	ranges: null,
+});
 // Each file's mtime and size, which change when it does.
 async function stampsOf(files: Iterable<string>): Promise<Map<string, string>> {
 	const found = new Map<string, string>();
@@ -161,11 +184,16 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 	let snapshot: Snapshot | undefined;
 	let sequence: Promise<unknown> = Promise.resolve();
 	let closed = false;
+	// Requests asked so far, and the last of them that the snapshot is recent enough for.
+	let asked = 0;
+	let checked = 0;
 
 	// Compare the size and mtime of the config's roots and every file the program has loaded with the last query's,
-	// and send TypeScript only what changed.
-	const refresh = async (): Promise<Snapshot> => {
+	// and send TypeScript only what changed. One check does for every request asked before it began, as a batch's are.
+	const refresh = async (request: number): Promise<Snapshot> => {
 		if (closed) throw new Error("Reference index is closed");
+		if (snapshot && request <= checked) return snapshot;
+		const latest = asked;
 		const parsed = await api.parseConfigFile(project.tsconfig);
 		options = parsed.options;
 		const roots = configFiles(parsed);
@@ -174,7 +202,10 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 		const changed = [...current.keys()].filter((file) => stamps.has(file) && stamps.get(file) !== current.get(file));
 		const deleted = [...stamps.keys()].filter((file) => !current.has(file));
 		const previous = snapshot;
-		if (previous && !created.length && !changed.length && !deleted.length) return previous;
+		if (previous && !created.length && !changed.length && !deleted.length) {
+			checked = latest;
+			return previous;
+		}
 		snapshot = previous
 			? await previous.update({
 					// A root is opened; a file only imported, back again, is resolved through what imports it.
@@ -195,6 +226,7 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 		const added = await stampsOf([...loaded].filter((file) => !current.has(file)));
 		stamps.clear();
 		for (const [file, stamp] of [...current, ...added]) stamps.set(file, stamp);
+		checked = latest;
 		// An update that changes nothing can return the snapshot it was given.
 		if (previous && previous !== snapshot) {
 			api.clearSourceFileCache();
@@ -208,6 +240,7 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 	const restart = () => {
 		api = new API({ cwd: project.root });
 		snapshot = undefined;
+		checked = 0;
 		stamps.clear();
 		known.clear();
 	};
@@ -217,10 +250,11 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 		const child = processOf(api);
 		return !!child && (child.exitCode !== null || child.signalCode !== null);
 	};
-	const serially = <T>(task: () => Promise<T>): Promise<T> => {
+	const serially = <T>(task: (request: number) => Promise<T>): Promise<T> => {
+		const request = ++asked;
 		const result = sequence.then(() => {
 			if (gone() && !closed) restart();
-			return untilExit(api, task()).catch((error: unknown) => {
+			return untilExit(api, task(request)).catch((error: unknown) => {
 				if ((error instanceof APIExitError || gone()) && !closed) restart();
 				throw error;
 			});
@@ -229,11 +263,19 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 		return result;
 	};
 
+	// Each file is named once while TypeScript keeps it as it is, however many references are in it.
+	const indexes = new WeakMap<SourceFile, DeclarationIndex>();
+	const indexOf = (sourceFile: SourceFile) => {
+		let index = indexes.get(sourceFile);
+		if (!index) indexes.set(sourceFile, (index = indexDeclarations(sourceFile)));
+		return index;
+	};
+
 	// Every reference TypeScript resolves to the symbol `handle` names, with where it sits and the call it makes.
-	const collect = async (handle: string, includeDeclaration: boolean, paths: PathMapper, current?: Snapshot) => {
+	const collect = async (handle: string, includeDeclaration: boolean, paths: PathMapper, request: number) => {
 		const ref = fromHandle(handle);
 		if (!ref) throw new Error(`${handle} not found`);
-		const active = current ?? (await refresh());
+		const active = await refresh(request);
 		// The graph covers files anywhere in the repository, sibling packages included, so references do too.
 		const inRepository = (absolute: string) => {
 			// Compare resolved paths: the project's may run through a symlink (`/var` on macOS), the repository's doesn't.
@@ -251,13 +293,6 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 		if (!inRepository(file)) throw new Error(`${handle} not found`);
 		const home = await active.getDefaultProjectForFile(file);
 		const source = await home?.program.getSourceFile(file);
-		// Each file is named once per query, however many of its references there are.
-		const indexes = new Map<string, DeclarationIndex>();
-		const indexOf = (sourceFile: SourceFile) => {
-			let index = indexes.get(sourceFile.fileName);
-			if (!index) indexes.set(sourceFile.fileName, (index = indexDeclarations(sourceFile)));
-			return index;
-		};
 		const declaration = source && findDeclaration(indexOf(source), ref.name, ref.kind);
 		if (!home || !source || !declaration) throw new Error(`${handle} not found`);
 		// Its overloads and merged declarations share its full name.
@@ -270,9 +305,9 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 			(declaration as { modifiers?: readonly Node[] }).modifiers?.find(
 				(modifier) => modifier.kind === SyntaxKind.DefaultKeyword,
 			);
-		const asked = named?.getStart(source) ?? start;
-		const subject = isConstructorDeclaration(declaration) ? declaration : getTouchingPropertyName(source, asked);
-		const entries = await home.languageService.getReferencedSymbolsForNode(subject, asked);
+		const place = named?.getStart(source) ?? start;
+		const subject = isConstructorDeclaration(declaration) ? declaration : getTouchingPropertyName(source, place);
+		const entries = await home.languageService.getReferencedSymbolsForNode(subject, place);
 		const found: Found[] = [];
 		const seen = new Set<string>();
 		const lines = new Map<string, string[]>();
@@ -317,6 +352,7 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 					.join("\n"),
 				...(container ? { container } : {}),
 				...(inType(reference) ? { inType: true as const } : {}),
+				...(onlyNames(reference) ? { imported: true as const } : {}),
 				...(call
 					? {
 							call: {
@@ -341,22 +377,26 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 	};
 
 	return {
+		uses: (handle, paths) =>
+			serially(async (asking) => {
+				const { name, found } = await collect(handle, false, paths, asking);
+				return found.filter(({ imported }) => !imported).map((item) => nodeOf(name, item));
+			}),
 		query: (request, paths) =>
-			serially(async () => {
+			serially(async (asking) => {
 				if (typeof request.symbol !== "string")
 					throw new Error(`request.symbol must be string (got ${JSON.stringify(request.symbol) ?? "undefined"})`);
 				if (request.includeDeclaration !== undefined && typeof request.includeDeclaration !== "boolean")
 					throw new Error(
 						`request.includeDeclaration must be boolean (got ${JSON.stringify(request.includeDeclaration)})`,
 					);
-				const { name, found, declaration } = await collect(request.symbol, request.includeDeclaration === true, paths);
-				const nodes: GraphNode[] = found.map(({ container, ...item }) => ({
-					handle: `${item.file}#reference:${item.line}:${item.col}:${item.endCol}`,
-					name,
-					...item,
-					...(container ? { in: container } : {}),
-					ranges: null,
-				}));
+				const { name, found, declaration } = await collect(
+					request.symbol,
+					request.includeDeclaration === true,
+					paths,
+					asking,
+				);
+				const nodes = found.map((item) => nodeOf(name, item));
 				return {
 					type: "references",
 					shown: nodes.length,
@@ -366,15 +406,17 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 				};
 			}),
 		program: (candidates) =>
-			serially(async () => {
+			serially(async (asking) => {
+				// One not looked at before needs a check of its own.
+				if (candidates.some((file) => !known.has(file))) checked = 0;
 				for (const file of candidates) known.add(file);
-				await refresh();
+				await refresh(asking);
 				return { files: loaded, options };
 			}),
 		choose: (leaves, cwd) => serially(() => pickConfig(leaves, cwd, (file) => api.parseConfigFile(file))),
 		reexport: (file, name) =>
-			serially(async () => {
-				const active = await refresh();
+			serially(async (asking) => {
+				const active = await refresh(asking);
 				const absolute = resolve(project.root, file);
 				const home = await active.getDefaultProjectForFile(absolute);
 				const source = await home?.program.getSourceFile(absolute);

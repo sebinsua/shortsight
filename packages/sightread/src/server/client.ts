@@ -17,7 +17,7 @@ export interface ServerConnection {
 	/** Rendered output, exactly what the CLI prints. */
 	query(
 		requests: Record<string, unknown>[],
-		options: { mode?: "text" | "json" | "raw"; in?: string; color?: boolean; cwd?: string },
+		options: { mode?: "text" | "json" | "raw"; in?: string; color?: boolean; cwd?: string; shell?: string },
 	): Promise<string>;
 	/** The working tree compared with `base`, or with where the branch left the default one: what the CLI prints. */
 	diff(base: string | undefined, options: { json: boolean; color: boolean }): Promise<string>;

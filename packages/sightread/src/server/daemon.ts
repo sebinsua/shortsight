@@ -1,15 +1,15 @@
 // Hold the graph and range cache behind a Unix socket.
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { join, relative, sep } from "node:path";
 import { runDiff } from "../diff/index.ts";
-import { nestedProjects, type Project } from "../project.ts";
+import { dependentProjects, nestedProjects, type Project } from "../project.ts";
 import { createPaths } from "../paths.ts";
 import { runQuery } from "../query.ts";
 import { createRangeIndex } from "../ranges.ts";
 import { createReferenceIndex } from "../references.ts";
-import { startGraphClient } from "../upstream.ts";
+import { startGraphClient, type RequestType } from "../upstream.ts";
 import { holdLock } from "./lock.ts";
 import { serverPaths } from "./paths.ts";
 import { projectSignature } from "./signature.ts";
@@ -24,12 +24,27 @@ interface Message {
 	mode?: "text" | "json" | "raw";
 	in?: string;
 	color?: boolean;
+	/** Where the request is about, and the directory its command ran in, which --cwd paths are relative to. */
 	cwd?: string;
+	shell?: string;
 	base?: string;
 	signature?: string;
 	leaves?: string[];
 	quietOnly?: boolean;
 }
+
+// Sightread lists every neighbour where the graph samples a few, so these limits mean more than its schema says.
+const limits: Record<string, string> = {
+	dependencyLimit: "Most calls, types and implementations to list for each symbol (default: all).",
+	neighborLimit: "Most dependencies and dependents to list for each symbol when `neighbors:true` (default: 32).",
+};
+const describeLimits = (request: RequestType): RequestType =>
+	request.type === "details"
+		? {
+				...request,
+				fields: request.fields.map((field) => ({ ...field, description: limits[field.name] ?? field.description })),
+			}
+		: request;
 
 function duration(name: string, fallback: number): number {
 	const number = Number(process.env[name]);
@@ -51,9 +66,13 @@ export async function runDaemon(project: Project): Promise<void> {
 	const signature = await projectSignature(project);
 	const client = await startGraphClient(project, { stderr: 2, cacheDirectory: join(paths.directory, "ttsc-cache") });
 	// The graph covers sibling packages in the same repository, so their ranges are read too.
-	const ranges = createRangeIndex(project.root, { within: createPaths(project.root).repository });
+	const { repository, project: realRoot } = createPaths(project.root);
+	const ranges = createRangeIndex(project.root, { within: repository });
 	const references = createReferenceIndex(project);
-	const nested = nestedProjects(project);
+	const nested = nestedProjects({ ...project, tsconfig: realpathSync(project.tsconfig) });
+	// As the asker would write them, and few enough to read.
+	const listed = (directories: string[], cwd = realRoot) =>
+		directories.map((directory) => relative(realpathSync(cwd), directory).replaceAll(sep, "/") || ".").slice(0, 5);
 	let lastUsed = Date.now();
 	let active = 0;
 	let closing = false;
@@ -126,7 +145,7 @@ export async function runDaemon(project: Project): Promise<void> {
 					break;
 				case "help":
 					value = [
-						...client.requestTypes(),
+						...client.requestTypes().map(describeLimits),
 						{
 							type: "references",
 							fields: [
@@ -149,9 +168,14 @@ export async function runDaemon(project: Project): Promise<void> {
 							references,
 							root: project.root,
 							tsconfig: relative(project.root, project.tsconfig).replaceAll(sep, "/"),
-							nestedProjects: nested
-								.map((directory) => relative(message.cwd ?? project.root, directory).replaceAll(sep, "/"))
-								.slice(0, 5),
+							nestedProjects: listed(nested, message.cwd),
+							dependents: () =>
+								listed(
+									dependentProjects({ ...project, root: realRoot }, repository).filter(
+										(directory) => !nested.includes(directory),
+									),
+									message.shell ?? message.cwd,
+								),
 						},
 						message.requests ?? [],
 						{

@@ -70,6 +70,30 @@ export function nestedProjects(project: Project): string[] {
 	return found;
 }
 
+const manifest = (directory: string): Record<string, unknown> => {
+	try {
+		return JSON.parse(readFileSync(join(directory, "package.json"), "utf8")) as Record<string, unknown>;
+	} catch {
+		return {};
+	}
+};
+
+/**
+ * The repository's other TypeScript projects whose package depends on this project's, so may use its code: a
+ * program holds what a project imports, not what imports it.
+ */
+export function dependentProjects(project: Project, repository: string): string[] {
+	const { name } = manifest(project.root);
+	if (typeof name !== "string") return [];
+	return nestedProjects({ root: repository, tsconfig: join(repository, "tsconfig.json") }).filter((directory) => {
+		if (directory === project.root) return false;
+		const { dependencies, devDependencies, peerDependencies } = manifest(directory);
+		return [dependencies, devDependencies, peerDependencies].some(
+			(listed) => !!listed && typeof listed === "object" && Object.hasOwn(listed, name),
+		);
+	});
+}
+
 function hasTsconfig(directory: string): boolean {
 	try {
 		return statSync(join(directory, "tsconfig.json")).isFile();

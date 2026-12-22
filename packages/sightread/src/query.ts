@@ -10,15 +10,18 @@ import {
 	normalizeResult,
 	traceBound,
 	traceCut,
+	useKind,
 	type GraphResult,
 } from "./model.ts";
 import { resolveNamesSettled } from "./names.ts";
-import { createPaths } from "./paths.ts";
+import { completeDetails } from "./details.ts";
+import { createPaths, type PathMapper } from "./paths.ts";
+import { checkFound } from "./found.ts";
 import type { RangeIndex } from "./ranges.ts";
 import type { ReferenceIndex } from "./references.ts";
 import { renderText } from "./render.ts";
 import { detailsOf, traceOf, type GraphSymbol, type Hop, type Trace } from "./response.ts";
-import { traceRefusal, unindexed, withUnindexed } from "./unindexed.ts";
+import { traceRefusal, unindexed } from "./unindexed.ts";
 import type { GraphClient } from "./upstream.ts";
 
 export interface QueryContext {
@@ -28,6 +31,8 @@ export interface QueryContext {
 	root?: string;
 	tsconfig?: string;
 	nestedProjects?: string[];
+	/** Other projects whose packages depend on this one's, relative to where the request came from. */
+	dependents?: () => string[];
 }
 
 export interface QueryOptions {
@@ -125,7 +130,7 @@ const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ?
 async function reverseTrace(
 	context: QueryContext,
 	request: Record<string, unknown>,
-	paths: ReturnType<typeof createPaths> | undefined,
+	paths: PathMapper | undefined,
 ): Promise<TraceAnswer | undefined> {
 	if (request.type !== "trace" || request.direction !== "reverse" || request.to !== undefined) return undefined;
 	const nodeless = await unindexed(context.ranges, request.from);
@@ -147,6 +152,7 @@ async function reverseTrace(
 		const { value } = await context.client.query({ ...request, maxNodes: budget, maxDepth });
 		const trace = traceOf(value);
 		if (!trace) return { value };
+		checkFound(request.from, trace.start, trace.candidates, paths);
 		const { reached: found, hops: walked, start: from, steps: _steps, truncated: _truncated, ...other } = trace;
 		start = from;
 		rest = other;
@@ -194,6 +200,28 @@ async function reverseTrace(
 	};
 }
 
+// A trace that finds no users can still have missed some: it follows declarations, and a call at a file's top level,
+// or in a test's callback, is in none.
+async function noteUnplaced(
+	context: QueryContext,
+	request: Record<string, unknown>,
+	paths: PathMapper | undefined,
+	answer: TraceAnswer,
+): Promise<TraceAnswer> {
+	if (!context.references || !paths || traceOf(answer.value)?.reached.length !== 0) return answer;
+	const { focus } = request;
+	const uses = await context.references.uses(String(request.from), paths).catch(() => []);
+	const unplaced = uses.filter(
+		(node) =>
+			!node.in &&
+			(focus === "types" ? useKind(node) === "type_ref" : focus !== "execution" || useKind(node) !== "type_ref"),
+	);
+	if (!unplaced.length) return answer;
+	const files = new Set(unplaced.map((node) => node.file)).size;
+	const note = `used ${plural(unplaced.length, "time")} in ${plural(files, "file")} outside any declaration, such as at a file's top level or in a test; ask references for them`;
+	return { ...answer, note: [answer.note, note].filter(Boolean).join("; ") };
+}
+
 interface Walk {
 	reached: GraphSymbol[];
 	hops: Hop[];
@@ -238,7 +266,7 @@ function cut(found: GraphSymbol[], walked: Hop[], start: string | undefined, lim
 async function fromReferences(
 	context: QueryContext,
 	request: Record<string, unknown>,
-	paths: ReturnType<typeof createPaths>,
+	paths: PathMapper,
 	bounds: { limit: number; maxDepth: number; depthAsked: boolean; complete: boolean },
 ): Promise<Walk> {
 	const { limit, maxDepth, depthAsked, complete } = bounds;
@@ -274,14 +302,7 @@ async function fromReferences(
 		}
 		const byte = (column: number) =>
 			Buffer.byteLength((content[node.line! - 1] ?? "").slice(0, column - 1), "utf8") + 1;
-		// A member or a local is read and written, unless it's called or named in a type.
-		const kind = !node.call
-			? node.inType
-				? "type_ref"
-				: "accesses"
-			: node.call.line === node.line && node.text?.slice(node.call.col - 1).startsWith("new ")
-				? "instantiates"
-				: "calls";
+		const kind = useKind(node);
 		// The graph's focus: execution follows what runs, types follows type references.
 		if (request.focus === "execution" ? kind === "type_ref" : request.focus === "types" && kind !== "type_ref")
 			continue;
@@ -365,6 +386,9 @@ async function fromReferences(
 	};
 }
 
+const asksUsers = ({ type, direction }: Record<string, unknown>) =>
+	type === "references" || (type === "trace" && direction === "reverse");
+
 /** Run one request or a batch and return exactly what the CLI prints. */
 export async function runQuery(
 	context: QueryContext,
@@ -400,13 +424,20 @@ export async function runQuery(
 					if (refusal) throw new Error(refusal);
 					// Raw output is the graph's own answer.
 					const traced = mode === "raw" ? undefined : await reverseTrace(context, item.request, paths);
-					if (traced) return traced;
+					if (traced) return await noteUnplaced(context, item.request, paths, traced);
 				}
 				const { value } = await context.client.query(item.request);
-				// Raw output is the graph's own answer, without the declarations it has no node for.
-				return item.request.type === "details" && mode !== "raw"
-					? await withUnindexed(context.ranges, value)
-					: { value };
+				// Raw output is the graph's own answer.
+				if (mode === "raw") return { value };
+				if (item.request.type === "details") return await completeDetails(context, item.request, value);
+				const trace = item.request.type === "trace" ? traceOf(value) : undefined;
+				if (trace) {
+					checkFound(item.request.from, trace.start, trace.candidates, paths);
+					if (item.request.to) checkFound(item.request.to, trace.target, trace.candidates, paths);
+					else if (item.request.direction === "reverse")
+						return await noteUnplaced(context, item.request, paths, { value });
+				}
+				return { value };
 			} catch (error) {
 				return { error: error instanceof Error ? error.message : String(error), cause: error };
 			}
@@ -434,6 +465,13 @@ export async function runQuery(
 		if ("note" in result && result.note) models[index].note = result.note;
 		if ("raise" in result && typeof result.raise === "string") models[index].raise = result.raise;
 	}
+	const dependents = requests.some(asksUsers) ? (context.dependents?.() ?? []) : [];
+	if (dependents.length)
+		for (const [index, model] of models.entries()) {
+			if (model.error || !asksUsers(requests[index]!)) continue;
+			const note = `${dependents.join(", ")} ${dependents.length === 1 ? "depends" : "depend"} on this package, so may use this too; ask there with --cwd ${dependents[0]}`;
+			model.note = [model.note, note].filter(Boolean).join("; ");
+		}
 	for (const model of models) if (context.tsconfig) model.tsconfig = context.tsconfig;
 	for (const model of models) model.nestedProjects = context.nestedProjects ?? [];
 	const filtered = options.in

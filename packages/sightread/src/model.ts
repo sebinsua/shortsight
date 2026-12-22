@@ -191,6 +191,15 @@ const membersCut = (value: unknown) => {
 	return typeof audit === "string" && audit.includes("member list was cut");
 };
 
+/** How a reference uses its symbol, as the graph would label the edge. */
+export function useKind(node: GraphNode): string {
+	// A member or a local is read and written, unless it's called or named in a type.
+	if (!node.call) return node.inType ? "type_ref" : "accesses";
+	return node.call.line === node.line && node.text?.slice(node.call.col - 1).startsWith("new ")
+		? "instantiates"
+		: "calls";
+}
+
 /** The graph stops an open walk at this many hops per symbol it may return, as well as at the symbols themselves. */
 export const HOPS_PER_NODE = 2;
 

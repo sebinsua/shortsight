@@ -225,3 +225,30 @@ test("a bounded discovery error is not cut at 240 characters", () => {
 	expect(expected.length).toBeGreaterThan(240);
 	expect(output).toMatchObject({ code: 1, err: expected });
 });
+
+test("references say which other packages depend on this one, as --cwd takes them", () => {
+	const root = directory();
+	git(root, "init", "-q");
+	const config = '{"include":["src"]}';
+	put(root, "packages/lib/tsconfig.json", config);
+	put(root, "packages/lib/package.json", '{"name":"lib"}');
+	put(root, "packages/lib/src/index.ts", "export function shared() { return 1; }\n");
+	put(root, "packages/app/tsconfig.json", config);
+	put(root, "packages/app/package.json", '{"name":"app","dependencies":{"lib":"*"}}');
+	put(
+		root,
+		"packages/app/src/main.ts",
+		'import { shared } from "../../lib/src/index";\nexport const go = () => shared();\n',
+	);
+	put(root, "packages/other/tsconfig.json", config);
+	put(root, "packages/other/package.json", '{"name":"other"}');
+	const lib = join(root, "packages/lib");
+	const app = join(root, "packages/app");
+	for (const at of [lib, app]) servers.set(at, { root: at, tsconfig: join(at, "tsconfig.json") });
+	const request = JSON.stringify({ type: "references", symbol: "packages/lib/src/index.ts#shared" });
+	expect(command(lib, request).out).toContain("note: ../app depends on this package");
+	expect(command(root, "--cwd", "packages/lib", request).out).toContain("ask there with --cwd packages/app");
+	const asked = command(root, "--cwd", "packages/app", request).out;
+	expect(asked).toContain("packages/app/src/main.ts");
+	expect(asked).not.toContain("note:");
+}, 60_000);

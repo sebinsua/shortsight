@@ -709,3 +709,83 @@ test("the reference index starts again when its process exits between queries", 
 		await index.close();
 	}
 }, 30_000);
+
+test("a batch of references checks the project's files once, and the next one sees an edit", async () => {
+	const project = join(repository, "batch");
+	mkdirSync(join(project, "src"), { recursive: true });
+	const config = join(project, "tsconfig.json");
+	const file = join(project, "src/a.ts");
+	writeFileSync(config, '{"include":["src"]}\n');
+	writeFileSync(file, "export function a() {}\nexport function b() { a(); }\n");
+	const index = createReferenceIndex({ root: project, tsconfig: config });
+	const paths = createPaths(project, repository);
+	const uses = () => index.uses("src/a.ts#a:function", paths).then((nodes) => nodes.map(({ line }) => line));
+	try {
+		expect(await Promise.all([uses(), uses(), uses()])).toEqual([[2], [2], [2]]);
+		writeFileSync(file, "export function a() {}\nexport function b() { a(); }\nexport function c() { a(); }\n");
+		expect(await Promise.all([uses(), uses()])).toEqual([
+			[2, 3],
+			[2, 3],
+		]);
+		// One asked while an earlier batch is still being answered sees an edit made in between.
+		const before = uses();
+		const after = before.then(() => {
+			writeFileSync(file, "export function a() {}\n");
+			return uses();
+		});
+		expect([await before, await after]).toEqual([[2, 3], []]);
+	} finally {
+		await index.close();
+	}
+}, 30_000);
+
+test("details lists everything a symbol calls and whatever implements it, and says when a limit cut it", () => {
+	const project = join(repository, "wide-details");
+	mkdirSync(join(project, "src"), { recursive: true });
+	writeFileSync(join(project, "tsconfig.json"), '{"include":["src"]}\n');
+	const names = ["one", "two", "three", "four", "five", "six"];
+	writeFileSync(
+		join(project, "src/a.ts"),
+		[
+			...names.map((name) => `export function ${name}() {}`),
+			`export function all() { ${names.map((name) => `${name}();`).join(" ")} }`,
+			"export interface Shape { area: number }",
+			...names.map((name) => `export class C${name} implements Shape { area = 1; }`),
+		].join("\n"),
+	);
+	const ask = (request: Record<string, unknown>) =>
+		(JSON.parse(runIn(project, "--json", JSON.stringify({ type: "details", ...request })).out) as GraphResult[])[0]!;
+	try {
+		// The graph answers for the `one` it has in another file, which another handle asked about is in.
+		const mixed = ask({ handles: ["src/old.ts#one:function", "src/a.ts#two:function"] });
+		expect(mixed.sections.unknown).toEqual(["src/old.ts#one:function"]);
+		expect(mixed.nodes.map(({ name }) => name)).toEqual(["two"]);
+		const all = ask({ handles: ["all"] });
+		expect([(all.sections.calls as unknown[]).length, all.raise]).toEqual([6, undefined]);
+		const some = ask({ handles: ["all"], dependencyLimit: 5 });
+		expect([(some.sections.calls as unknown[]).length, some.raise]).toEqual([5, "details.dependencyLimit"]);
+		expect((ask({ handles: ["Shape"] }).sections.implementedBy as unknown[]).length).toBe(6);
+	} finally {
+		runIn(project, "stop");
+	}
+}, 30_000);
+
+test("a trace says when its symbol isn't there, or is only used outside any declaration", () => {
+	const project = join(repository, "nothing-shown");
+	mkdirSync(join(project, "src"), { recursive: true });
+	writeFileSync(join(project, "tsconfig.json"), '{"include":["src"]}\n');
+	writeFileSync(join(project, "src/a.ts"), "export function a() {}\nexport function quiet() {}\na();\n");
+	const trace = (from: string) => runIn(project, JSON.stringify({ type: "trace", from, direction: "reverse" }));
+	try {
+		expect(trace("a").out).toContain("note: used 1 time in 1 file outside any declaration");
+		expect(runIn(project, '{"type":"trace","from":"a","direction":"reverse","complete":true}').out).toContain(
+			"note: used 1 time",
+		);
+		expect(trace("quiet").out).not.toContain("note:");
+		expect(trace("src/a.ts#gone:function").err).toContain("src/a.ts#gone:function not found");
+		// The graph would answer for the `a` it has elsewhere.
+		expect(trace("src/old.ts#a:function").err).toContain("not found; nearest: src/a.ts#a:function");
+	} finally {
+		runIn(project, "stop");
+	}
+}, 30_000);

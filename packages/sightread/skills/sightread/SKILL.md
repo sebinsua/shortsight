@@ -29,5 +29,5 @@ sightread '[{"type":"references","symbol":"Session.refresh"},{"type":"trace","fr
 Read only the line ranges it gives. After editing, verify with the project's type check. Line numbers
 change when files do, so ask again rather than reuse old ones.
 
-Run it from where you are. If that's the root of a monorepo, a note names the packages to run it from
-instead. `sightread --help` lists every field.
+Run it from where you are. In a monorepo, an answer covers one package and what it imports: a note names
+the packages to run it from instead, or those that may use the same code, so ask there too. `sightread --help` lists every field.

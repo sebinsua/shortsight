@@ -2,7 +2,7 @@
 // Parse the sightread command and route requests to a project daemon.
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { findProject, type Project } from "./project.ts";
 import { connect, listServers, locateProject, onServerStart, stopAllServers, stopServer } from "./server/client.ts";
 
@@ -95,7 +95,8 @@ async function query(
 		await connect(project)
 	).query(requests, {
 		mode,
-		cwd,
+		cwd: resolve(cwd),
+		shell: process.cwd(),
 		in: within,
 		color: mode === "text" && process.stdout.isTTY && process.env.NO_COLOR === undefined,
 	});
