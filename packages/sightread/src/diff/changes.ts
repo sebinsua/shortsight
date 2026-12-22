@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import type { GraphNode } from "../model.ts";
 import { graphKind } from "../naming.ts";
-import { handleFor, indexedDeclarations, type Declaration, type DeclarationParser } from "../ranges.ts";
+import { handleFor, indexedDeclarations, type Declaration, type Parser } from "../ranges.ts";
 import type { GitChanges, GitFile } from "./git.ts";
 import { isTypeScript } from "./git.ts";
 
@@ -47,7 +47,7 @@ const ranges = (items: Declaration[]) => items.map(({ start, end }) => ({ start,
 export async function matchChanges(
 	git: GitChanges,
 	projectRoot: string,
-	parser: DeclarationParser,
+	parser: Parser,
 	/** Whether the project's program loads a file, given its absolute path, as one a sibling package holds. */
 	inProgram: (absolute: string) => boolean = () => false,
 ): Promise<MatchedChanges> {

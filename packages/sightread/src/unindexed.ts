@@ -1,7 +1,8 @@
 // Answer for declarations the graph has no node for, such as an enum's members, from their own parse.
-import { fromHandle, object } from "./model.ts";
+import { fromHandle } from "./model.ts";
 import { graphKind, type DeclarationKind } from "./naming.ts";
 import { graphNameOf, type Declaration, type RangeIndex } from "./ranges.ts";
+import { detailsOf } from "./response.ts";
 
 /** The declaration a handle names when the graph has no node for it. */
 export async function unindexed(ranges: RangeIndex, handle: unknown): Promise<Declaration | undefined> {
@@ -37,19 +38,17 @@ export async function traceRefusal(ranges: RangeIndex, request: Record<string, u
 
 /** Give each handle `details` didn't know its declaration's node, which has lines but no edges. */
 export async function withUnindexed(ranges: RangeIndex, value: unknown): Promise<{ value: unknown; note?: string }> {
-	const result = object(object(value)?.result) ?? object(value);
-	const unknown = Array.isArray(result?.unknown) ? result.unknown : [];
+	const result = detailsOf(value);
+	if (!result) return { value };
 	const found: Array<[string, Declaration]> = [];
-	for (const handle of unknown) {
+	for (const handle of result.unknown) {
 		const declaration = await unindexed(ranges, handle);
-		if (declaration) found.push([handle as string, declaration]);
+		if (declaration) found.push([handle, declaration]);
 	}
-	if (!result || !found.length) return { value };
-	result.nodes = [
-		...(Array.isArray(result.nodes) ? result.nodes : []),
-		...found.map(([handle, declaration]) => ({ id: handle, ...fromHandle(handle), kind: declaration.kind })),
-	];
-	result.unknown = unknown.filter((handle) => !found.some(([known]) => known === handle));
+	if (!found.length) return { value };
+	for (const [handle, declaration] of found)
+		result.nodes.push({ id: handle, ...fromHandle(handle)!, kind: declaration.kind });
+	result.unknown = result.unknown.filter((handle) => !found.some(([known]) => known === handle));
 	const names = found.map(([, declaration]) => declaration.name);
 	const one = names.length === 1;
 	return {

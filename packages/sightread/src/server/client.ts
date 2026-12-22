@@ -13,18 +13,14 @@ import { projectSignature } from "./signature.ts";
 export interface ServerConnection {
 	project: Project;
 	pid: number;
-	/** When the server process started, in epoch milliseconds, from `ping`. */
-	startedAt: number;
 	/** Rendered output, exactly what the CLI prints. */
 	query(
 		requests: Record<string, unknown>[],
 		options: { mode?: "text" | "json" | "raw"; in?: string; color?: boolean; json?: boolean; cwd?: string },
 	): Promise<string>;
-	/** Upstream values, unchanged, one per request in input order. */
-	values(requests: Record<string, unknown>[]): Promise<unknown[]>;
+	/** The working tree compared with `base`, or with where the branch left the default one: what the CLI prints. */
+	diff(base: string | undefined, options: { json: boolean; color: boolean }): Promise<string>;
 	requestTypes(): Promise<RequestType[]>;
-	/** Stop this server, start a fresh one and return a connection to it. */
-	restart(): Promise<ServerConnection>;
 }
 
 interface Ping {
@@ -32,7 +28,6 @@ interface Ping {
 	pid: number;
 	project: string;
 	lastUsed: number;
-	startedAt: number;
 	active: number;
 }
 
@@ -225,26 +220,22 @@ async function start(paths: ServerPaths, project: Project, signature: string): P
 }
 
 function connection(project: Project, live: Ping, paths: ServerPaths): ServerConnection {
-	const retry = async <T>(message: object): Promise<T> => {
+	const retry = async <T>(message: object, timeout?: number): Promise<T> => {
 		try {
-			return (await exchange(paths.socket, message)) as T;
+			return (await exchange(paths.socket, message, timeout)) as T;
 		} catch (error) {
 			if (error instanceof ServerRequestError || error instanceof SocketTimeoutError) throw error;
 			await connect(project);
-			return exchange(serverPaths(project).socket, message) as Promise<T>;
+			return exchange(serverPaths(project).socket, message, timeout) as Promise<T>;
 		}
 	};
 	return {
 		project,
 		pid: live.pid,
-		startedAt: live.startedAt,
 		query: (requests, options) => retry<string>({ type: "query", requests, ...options }),
-		values: (requests) => retry<unknown[]>({ type: "values", requests }),
+		// Longer than a query: it runs Git several times and traces every change.
+		diff: (base, options) => retry<string>({ type: "diff", base, ...options }, 600_000),
 		requestTypes: () => retry<RequestType[]>({ type: "help" }),
-		restart: async () => {
-			await withStartLock(paths.start, () => stopAt(paths));
-			return connect(project);
-		},
 	};
 }
 

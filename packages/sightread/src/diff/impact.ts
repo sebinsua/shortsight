@@ -1,15 +1,23 @@
 // Query graph impact and add syntax-backed callers, chains, and direct test sites.
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
-import { API } from "typescript/async";
-import { closeAPI, untilExit } from "../api.ts";
-import { fromHandle, HOPS_PER_NODE, object, traceCut, type GraphNode } from "../model.ts";
-import type { Project } from "../project.ts";
-import { handleFor, indexedDeclarations, type Declaration, type DeclarationParser } from "../ranges.ts";
-import { connect, type ServerConnection } from "../server/client.ts";
+import { fromHandle, HOPS_PER_NODE, traceCut, type GraphNode } from "../model.ts";
+import type { ParsedConfig, Project } from "../project.ts";
+import { handleFor, indexedDeclarations, type Declaration, type Parser } from "../ranges.ts";
+import type { ReferenceIndex } from "../references.ts";
+import { traceOf, type Hop, type Trace } from "../response.ts";
+import type { GraphClient } from "../upstream.ts";
 import type { ChangedSymbol, MatchedChanges } from "./changes.ts";
 import type { GitChanges } from "./git.ts";
+
+/** What a diff uses of the server it runs in. */
+export interface DiffContext {
+	project: Project;
+	client: GraphClient;
+	ranges: Parser;
+	references: Pick<ReferenceIndex, "program">;
+}
 
 export interface Impact {
 	changed: ChangedSymbol[];
@@ -18,7 +26,6 @@ export interface Impact {
 	chains: Array<{ handles: string[]; hops: Array<{ from: string; to: string; kind: string }>; byName?: true }>;
 	tests: Array<GraphNode & { byName?: true }>;
 	notes: string[];
-	server: ServerConnection;
 }
 
 // The graph caps a trace at the symbols asked for and twice as many hops. Within that, an impact trace holds every
@@ -33,19 +40,8 @@ const trace = (symbol: ChangedSymbol, direction: "impact" | "reverse", maxNodes:
 	maxDepth: 3,
 	maxNodes,
 });
-const result = (value: unknown) => object(object(value)?.result) ?? {};
-const handleOf = (value: unknown) => (typeof object(value)?.id === "string" ? String(object(value)?.id) : undefined);
-const startLine = (value: unknown) => {
-	const item = object(value);
-	const span = object(item?.sourceSpan);
-	return typeof span?.startLine === "number" ? span.startLine : typeof item?.line === "number" ? item.line : undefined;
-};
-const edgesOf = (value: unknown): Record<string, unknown>[] => {
-	const hops = result(value).hops;
-	return Array.isArray(hops) ? hops.filter((item): item is Record<string, unknown> => !!object(item)) : [];
-};
 // Its budget, not its depth, cut the walk.
-const capped = (value: unknown) => traceCut(result(value), IMPACT_LIMIT, 3) === "maxNodes";
+const capped = (value: Trace) => traceCut(value, IMPACT_LIMIT, 3) === "maxNodes";
 
 function searchable(item: ChangedSymbol, declarations: Declaration[]): boolean {
 	const indexed = indexedDeclarations(declarations);
@@ -64,30 +60,24 @@ interface ImportPaths {
 	paths: Record<string, string[]>;
 }
 
-async function importPaths(project: Project): Promise<ImportPaths> {
-	const api = new API({ cwd: project.root });
-	try {
-		const parsed = await untilExit(api, api.parseConfigFile(project.tsconfig));
-		// TypeScript still reports these two, but leaves them out of its types.
-		const options: typeof parsed.options & { baseUrl?: unknown; pathsBasePath?: unknown } = parsed.options;
-		const paths = options.paths;
-		return {
-			root: project.root,
-			baseUrl: typeof options.baseUrl === "string" ? options.baseUrl : undefined,
-			pathsBasePath: typeof options.pathsBasePath === "string" ? options.pathsBasePath : dirname(project.tsconfig),
-			paths:
-				paths && typeof paths === "object" && !Array.isArray(paths)
-					? Object.fromEntries(
-							Object.entries(paths).filter(
-								(entry): entry is [string, string[]] =>
-									Array.isArray(entry[1]) && entry[1].every((part) => typeof part === "string"),
-							),
-						)
-					: {},
-		};
-	} finally {
-		await closeAPI(api);
-	}
+function importPaths(project: Project, parsed: ParsedConfig["options"]): ImportPaths {
+	// TypeScript still reports these two, but leaves them out of its types.
+	const options: typeof parsed & { baseUrl?: unknown; pathsBasePath?: unknown } = parsed;
+	const paths = options.paths;
+	return {
+		root: project.root,
+		baseUrl: typeof options.baseUrl === "string" ? options.baseUrl : undefined,
+		pathsBasePath: typeof options.pathsBasePath === "string" ? options.pathsBasePath : dirname(project.tsconfig),
+		paths:
+			paths && typeof paths === "object" && !Array.isArray(paths)
+				? Object.fromEntries(
+						Object.entries(paths).filter(
+							(entry): entry is [string, string[]] =>
+								Array.isArray(entry[1]) && entry[1].every((part) => typeof part === "string"),
+						),
+					)
+				: {},
+	};
 }
 
 function matchesModule(resolved: string, target: string): boolean {
@@ -219,40 +209,44 @@ function selectChanges(matched: MatchedChanges) {
 	return { ordered, changed, notes };
 }
 
-async function queryGraph(project: Project, changed: ChangedSymbol[]) {
-	const active = changed.filter(({ node }) => node.status !== "deleted");
-	let server = await connect(project);
-	const requests = active.map((item) => trace(item, "impact", IMPACT_LIMIT));
-	let values = requests.length ? await server.values(requests) : [];
-	const staleTime = async () => {
-		for (const path of new Set(changed.map(({ node }) => node.file))) {
-			try {
-				if ((await stat(join(project.root, path))).mtimeMs > server.startedAt) return true;
-			} catch {
-				/* Deleted paths have no current timestamp. */
-			}
-		}
-		return false;
-	};
-	const mismatches = () =>
-		active.flatMap((item, index) => {
-			const line = startLine(result(values[index]).start);
-			return line !== undefined && !item.codeStarts.includes(line) ? [{ item, line }] : [];
-		});
-	if ((await staleTime()) || mismatches().length) {
-		server = await server.restart();
-		values = requests.length ? await server.values(requests) : [];
-	}
-	const skipped = new Set(mismatches().map(({ item }) => item.node.handle));
-	return {
-		active: active.filter((item) => !skipped.has(item.node.handle)),
-		server,
-		values: values.filter((_, index) => !skipped.has(active[index].node.handle)),
-		notes: [...skipped].map((handle) => `${handle}: graph disagrees with the file; skipped`),
-	};
+interface Traced {
+	item: ChangedSymbol;
+	/** Undefined when the graph didn't answer with a trace. */
+	impact?: Trace;
+	/** The nearest callers, asked for when the impact trace was cut short. */
+	reverse?: Trace;
 }
 
-function createLookup(git: GitChanges, project: Project, parser: DeclarationParser, matched: MatchedChanges): Lookup {
+async function traceAll(client: GraphClient, items: ChangedSymbol[], direction: "impact" | "reverse", limit: number) {
+	return (await client.batch(items.map((item) => trace(item, direction, limit)))).map(({ value }) => traceOf(value));
+}
+
+// The graph checks the files for changes on every request, so its answer is for the files as they are now. One saved
+// between being parsed here and traced there can still differ, and is left out.
+async function queryGraph(client: GraphClient, changed: ChangedSymbol[]) {
+	const active = changed.filter(({ node }) => node.status !== "deleted");
+	const impacts = await traceAll(client, active, "impact", IMPACT_LIMIT);
+	const traced: Traced[] = [];
+	const notes: string[] = [];
+	for (const [index, item] of active.entries()) {
+		const impact = impacts[index];
+		const line = impact?.start?.sourceSpan?.startLine ?? impact?.start?.line;
+		if (line !== undefined && !item.codeStarts.includes(line))
+			notes.push(`${item.node.handle}: graph disagrees with the file; skipped`);
+		else traced.push({ item, impact });
+	}
+	const cut = traced.filter(({ impact }) => impact && capped(impact));
+	const reverses = await traceAll(
+		client,
+		cut.map(({ item }) => item),
+		"reverse",
+		REVERSE_LIMIT,
+	);
+	for (const [index, entry] of cut.entries()) entry.reverse = reverses[index];
+	return { traced, notes };
+}
+
+function createLookup(git: GitChanges, project: Project, parser: Parser, matched: MatchedChanges): Lookup {
 	const declarations = matched.current;
 	const getDeclarations = async (file: string): Promise<Declaration[]> => {
 		const cached = declarations.get(file);
@@ -282,49 +276,32 @@ function createLookup(git: GitChanges, project: Project, parser: DeclarationPars
 	return { getDeclarations, nodeFor };
 }
 
-async function reverseFallback(active: ChangedSymbol[], values: unknown[], server: ServerConnection) {
-	const truncated = active.flatMap((item, index) => (capped(values[index]) ? [{ item, index }] : []));
-	const reverseValues = truncated.length
-		? await server.values(truncated.map(({ item }) => trace(item, "reverse", REVERSE_LIMIT)))
-		: [];
-	const reverseByIndex = new Map(truncated.map(({ index }, position) => [index, reverseValues[position]]));
-	return reverseByIndex;
-}
-
 type Chain = Impact["chains"][number];
-type Hop = Chain["hops"][number];
+type ChainHop = Chain["hops"][number];
 
-function incomingEdges(
-	item: ChangedSymbol,
-	edges: Record<string, unknown>[],
-	testMap: Map<string, GraphNode & { byName?: true }>,
-) {
-	const incoming = new Map<string, Hop[]>();
+function incomingEdges(item: ChangedSymbol, edges: Hop[], testMap: Map<string, GraphNode & { byName?: true }>) {
+	const incoming = new Map<string, ChainHop[]>();
 	for (const edge of edges) {
-		if (typeof edge.from !== "string" || typeof edge.to !== "string") continue;
-		const evidence = object(edge.evidence);
-		if (typeof evidence?.file === "string" && testFile(evidence.file) && edge.to === item.node.handle) {
-			const line = typeof evidence.startLine === "number" ? evidence.startLine : undefined;
-			if (line !== undefined) {
-				const key = `${evidence.file}:${line}:${item.node.name}`;
-				testMap.set(key, {
-					handle: `${evidence.file}#${item.node.name}:site:${line}-${line}`,
-					name: item.node.name,
-					file: evidence.file,
-					ranges: null,
-					site: { start: line, end: line },
-				});
-			}
+		const { evidence } = edge;
+		if (evidence && testFile(evidence.file) && edge.to === item.node.handle) {
+			const line = evidence.startLine;
+			testMap.set(`${evidence.file}:${line}:${item.node.name}`, {
+				handle: `${evidence.file}#${item.node.name}:site:${line}-${line}`,
+				name: item.node.name,
+				file: evidence.file,
+				ranges: null,
+				site: { start: line, end: line },
+			});
 		}
 		const existing = incoming.get(edge.to) ?? [];
 		if (!existing.some((hop) => hop.from === edge.from && hop.kind === edge.kind))
-			existing.push({ from: edge.from, to: edge.to, kind: typeof edge.kind === "string" ? edge.kind : "unknown" });
+			existing.push({ from: edge.from, to: edge.to, kind: edge.kind });
 		incoming.set(edge.to, existing);
 	}
 	return incoming;
 }
 
-function findChains(item: ChangedSymbol, incoming: Map<string, Hop[]>, changedHandles: Set<string>): Chain[] {
+function findChains(item: ChangedSymbol, incoming: Map<string, ChainHop[]>, changedHandles: Set<string>): Chain[] {
 	const found: Chain[] = [];
 	const visit = (target: string, tail: Chain, seen: Set<string>) => {
 		if (tail.handles.length > 3) return;
@@ -370,35 +347,29 @@ async function recordChains(
 }
 
 async function graphChains(input: {
-	active: ChangedSymbol[];
+	traced: Traced[];
 	changed: ChangedSymbol[];
-	values: unknown[];
-	reverseByIndex: Map<number, unknown>;
 	notes: string[];
 	callerMap: Map<string, GraphNode>;
 	testMap: Map<string, GraphNode & { byName?: true }>;
 	chains: Impact["chains"];
 	nodeFor: Lookup["nodeFor"];
 }) {
-	const { active, changed, values, reverseByIndex, notes, callerMap, testMap, chains, nodeFor } = input;
+	const { traced, changed, notes, callerMap, testMap, chains, nodeFor } = input;
 	const changedHandles = new Set(changed.map(({ node }) => node.handle));
-	for (let index = 0; index < active.length; index++) {
-		const item = active[index];
-		let value = values[index];
-		if (!handleOf(result(value).start)) {
+	for (const { item, impact, reverse } of traced) {
+		if (!impact?.start) {
 			notes.push(`${item.node.name}: not indexed: outside tsconfig or unsupported declaration`);
 			continue;
 		}
-		let edges = edgesOf(value);
-		const cut = traceCut(result(value), IMPACT_LIMIT, 3);
+		const edges = [...impact.hops, ...(reverse?.hops ?? [])];
+		const cut = traceCut(impact, IMPACT_LIMIT, 3);
 		if (cut === "maxNodes") {
-			const hops = edgesOf(value).length >= IMPACT_LIMIT * HOPS_PER_NODE;
+			const hops = impact.hops.length >= IMPACT_LIMIT * HOPS_PER_NODE;
 			notes.push(
 				`${item.node.name}: impact truncated at ${hops ? `${IMPACT_LIMIT * HOPS_PER_NODE} hops` : `${IMPACT_LIMIT} callers`}; reverse trace used`,
 			);
-			value = reverseByIndex.get(index);
-			edges = [...edges, ...edgesOf(value)];
-			if (traceCut(result(value), REVERSE_LIMIT, 3) === "maxNodes")
+			if (reverse && traceCut(reverse, REVERSE_LIMIT, 3) === "maxNodes")
 				notes.push(`${item.node.name}: callers truncated at ${REVERSE_LIMIT} in the reverse trace too`);
 		}
 		// The graph leaves out a dispatch to 12 or more implementations, so callers through it aren't shown.
@@ -412,7 +383,7 @@ async function graphChains(input: {
 async function deletedCallers(input: {
 	git: GitChanges;
 	project: Project;
-	parser: DeclarationParser;
+	parser: Parser;
 	changed: ChangedSymbol[];
 	getDeclarations: Lookup["getDeclarations"];
 	nodeFor: Lookup["nodeFor"];
@@ -454,7 +425,7 @@ function nodeStatusOwnFile(item: ChangedSymbol): boolean {
 async function testSites(input: {
 	git: GitChanges;
 	project: Project;
-	parser: DeclarationParser;
+	parser: Parser;
 	changed: ChangedSymbol[];
 	getDeclarations: Lookup["getDeclarations"];
 	testMap: Map<string, GraphNode & { byName?: true }>;
@@ -488,21 +459,19 @@ async function testSites(input: {
 /** Collect capped changes, fresh graph impact, fallback callers, and test sites. */
 export async function collectImpact(
 	git: GitChanges,
-	project: Project,
-	parser: DeclarationParser,
+	{ project, client, ranges: parser }: Pick<DiffContext, "project" | "client" | "ranges">,
+	options: ParsedConfig["options"],
 	matched: MatchedChanges,
 ): Promise<Impact> {
 	const { ordered, changed, notes } = selectChanges(matched);
-	const queried = await queryGraph(project, changed);
-	const { active, server, values } = queried;
+	const queried = await queryGraph(client, changed);
 	notes.push(...queried.notes);
 	const { getDeclarations, nodeFor } = createLookup(git, project, parser, matched);
 	const callerMap = new Map<string, GraphNode>();
 	const testMap = new Map<string, GraphNode & { byName?: true }>();
 	const chains: Impact["chains"] = [];
-	const reverseByIndex = await reverseFallback(active, values, server);
-	const config = await importPaths(project);
-	await graphChains({ active, changed, values, reverseByIndex, notes, callerMap, testMap, chains, nodeFor });
+	const config = importPaths(project, options);
+	await graphChains({ traced: queried.traced, changed, notes, callerMap, testMap, chains, nodeFor });
 	const { inProgram } = matched;
 	await deletedCallers({
 		git,
@@ -536,6 +505,5 @@ export async function collectImpact(
 		),
 		tests: tests.slice(0, 200),
 		notes,
-		server,
 	};
 }

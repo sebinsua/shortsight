@@ -3,10 +3,13 @@ import { afterAll, afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { runDiff } from "../src/diff/index.ts";
 import { readGitChanges } from "../src/diff/git.ts";
 import { renderDiffText } from "../src/diff/render.ts";
+import type { Project } from "../src/project.ts";
 import { connect, stopAllServers, stopServer } from "../src/server/client.ts";
+
+const runDiff = async (project: Project, base: string | undefined, options: { json: boolean; color: boolean }) =>
+	(await connect(project)).diff(base, options);
 
 const originalRuntime = process.env.XDG_RUNTIME_DIR;
 // A short, resolved temporary root: macOS links /tmp to /private/tmp, and socket paths have a length limit.
@@ -392,7 +395,7 @@ test("with no other branch the default base is HEAD, and explicit HEAD works", a
 	);
 }, 30_000);
 
-test("reuses a fresh daemon and refreshes after a same-line source edit", async () => {
+test("one server answers before and after a source edit", async () => {
 	const f = fixture({
 		"client/src/api.ts": "export function target() { return 1; }\n",
 		"client/src/api.test.ts": "import { target } from './api';\nexport function check() { return 1; }\n",
@@ -423,7 +426,15 @@ test("reuses a fresh daemon and refreshes after a same-line source edit", async 
 			"  target on line 2",
 		].join("\n"),
 	);
-	expect((await connect(f.project)).pid).not.toBe(one.pid);
+	expect((await connect(f.project)).pid).toBe(one.pid);
+}, 30_000);
+
+test("a sibling file created after the import that names it is part of the project", async () => {
+	const f = fixture({ "client/src/a.ts": "export const a = 1;\n" });
+	f.put("client/src/a.ts", 'import { shared } from "../../lib/shared";\nexport const a = shared();\n');
+	expect(await f.run()).not.toContain("lib/shared.ts");
+	f.put("lib/shared.ts", "export function shared() { return 1; }\n");
+	expect(await f.run()).toContain("lib/shared.ts  (new file)\n  1-1  shared  added");
 }, 30_000);
 
 test("edited overloads and merged interfaces each keep every range", async () => {

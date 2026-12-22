@@ -1,9 +1,11 @@
 // Find the nearest TypeScript project and suggest nearby projects when none contains the start directory.
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { API, type Snapshot } from "typescript/async";
+import type { API, Snapshot } from "typescript/async";
 import { closeAPI, untilExit } from "./api.ts";
 import { parseJSONC } from "./runtime.ts";
+
+export type ParsedConfig = Awaited<ReturnType<API["parseConfigFile"]>>;
 
 export interface Project {
 	/** Absolute directory containing the tsconfig. */
@@ -16,18 +18,26 @@ export class DiscoveryError extends Error {}
 
 const skipped = new Set([".llm-ephemeral", "node_modules", ".bare", ".git", "dist", "build"]);
 
-/** Count the same source files used when choosing a referenced TypeScript project. Pass an API to reuse it. */
-export async function projectFiles(project: Project, shared?: API): Promise<Set<string>> {
-	const api = shared ?? new API({ cwd: project.root });
+const isSource = (name: string) => /\.(?:ts|tsx|mts|cts)$/.test(name) && !/\.d\.(?:ts|mts|cts)$/.test(name);
+
+/** The source files a parsed config names. */
+export function configFiles(parsed: ParsedConfig): Set<string> {
+	return new Set(parsed.fileNames.filter(isSource).map((name) => resolve(name)));
+}
+
+// Loaded only when needed: every command finds its project, and few need TypeScript to.
+async function startAPI(cwd: string): Promise<API> {
+	const { API } = await import("typescript/async");
+	return new API({ cwd });
+}
+
+/** Count the same source files used when choosing a referenced TypeScript project. */
+export async function projectFiles(project: Project): Promise<Set<string>> {
+	const api = await startAPI(project.root);
 	try {
-		const parsed = await untilExit(api, api.parseConfigFile(project.tsconfig));
-		return new Set(
-			parsed.fileNames
-				.filter((name) => /\.(?:ts|tsx|mts|cts)$/.test(name) && !/\.d\.(?:ts|mts|cts)$/.test(name))
-				.map((name) => resolve(name)),
-		);
+		return configFiles(await untilExit(api, api.parseConfigFile(project.tsconfig)));
 	} finally {
-		if (!shared) await closeAPI(api);
+		await closeAPI(api);
 	}
 }
 
@@ -38,26 +48,6 @@ export async function sourceFileNames(snapshot: Snapshot): Promise<Set<string>> 
 		for (const name of await opened.program.getSourceFileNames())
 			if (!name.split(/[\\/]/).includes("node_modules")) files.add(resolve(name));
 	return files;
-}
-
-/** The files the compiler loads for a project, as {@link sourceFileNames}, from a program built for the purpose. */
-export async function programFiles(project: Project): Promise<Set<string>> {
-	const api = new API({ cwd: project.root });
-	try {
-		return await untilExit(
-			api,
-			(async () => {
-				const snapshot = await api.createSnapshot({ openProjects: [project.tsconfig] });
-				try {
-					return await sourceFileNames(snapshot);
-				} finally {
-					await snapshot.dispose();
-				}
-			})(),
-		);
-	} finally {
-		await closeAPI(api);
-	}
 }
 
 /** List nearby tsconfig directories below the graphed config, up to three levels deep. */
@@ -134,16 +124,14 @@ async function chosenConfig(solution: string, cwd: string): Promise<string> {
 	}
 	visit(solution);
 	if (leaves.length === 1) return leaves[0];
-	const api = new API({ cwd: dirname(solution) });
+	const api = await startAPI(dirname(solution));
 	try {
 		let best = solution;
 		let bestContains = false;
 		let bestCount = -1;
 		for (const file of leaves) {
 			const parsed = await untilExit(api, api.parseConfigFile(file));
-			const files = parsed.fileNames.filter(
-				(name) => /\.(?:ts|tsx|mts|cts)$/.test(name) && !/\.d\.(?:ts|mts|cts)$/.test(name),
-			);
+			const files = parsed.fileNames.filter(isSource);
 			const contains = files.some((name) => {
 				const path = relative(cwd, name);
 				return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);

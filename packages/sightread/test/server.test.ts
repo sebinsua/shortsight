@@ -270,33 +270,9 @@ test("concurrent callers share one daemon", async () => {
 	expect(new Set(callers.map(({ pid }) => pid)).size).toBe(1);
 }, 30_000);
 
-test("returns raw graph values", async () => {
-	const one = await connect(project(first.root));
-	const values = await one.values(lookup("greet"));
-	expect(values).toHaveLength(1);
-	expect((values[0] as { result: { hits: { name: string }[] } }).result.hits.some(({ name }) => name === "greet")).toBe(
-		true,
-	);
-}, 30_000);
-
 test("returns request types", async () => {
 	const one = await connect(project(first.root));
 	expect((await one.requestTypes()).some(({ type }) => type === "lookup")).toBe(true);
-}, 30_000);
-
-test("restart replaces the daemon", async () => {
-	const one = await connect(project(first.root));
-	const restarted = await one.restart();
-	expect(restarted.pid).not.toBe(one.pid);
-}, 30_000);
-
-test("values retries once after its server exits", async () => {
-	const projectPath = project(first.root);
-	const connection = await connect(projectPath);
-	await stopServer(projectPath);
-	const values = await connection.values(lookup("greet"));
-	expect(values).toHaveLength(1);
-	expect((values[0] as { result: { hits: unknown[] } }).result.hits.length).toBeGreaterThan(0);
 }, 30_000);
 
 test("requestTypes retries once after its server exits", async () => {

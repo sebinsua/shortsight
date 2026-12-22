@@ -5,6 +5,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { graphKind, type DeclarationKind } from "./naming.ts";
 import type { RangeIndex } from "./ranges.ts";
 import type { PathMapper } from "./paths.ts";
+import { object, resultOf, traceOf, type Trace } from "./response.ts";
 
 export interface GraphNode {
 	handle: string;
@@ -161,12 +162,6 @@ export function inheritRequest(source: GraphResult, target: GraphResult): GraphR
 	return target;
 }
 
-export function object(value: unknown): Record<string, unknown> | undefined {
-	return value !== null && typeof value === "object" && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: undefined;
-}
-
 // The graph escapes a `#` in a name, as in `Row.\#count`, so only an unescaped one ends the file.
 export function fromHandle(value: string): { file: string; name: string; kind: string } | undefined {
 	const match = /^(.*)(?<!\\)#((?:\\#|[^#])+):([^:]+)$/.exec(value);
@@ -204,22 +199,19 @@ export function traceBound(value: unknown, fallback: number): number {
 	return typeof value === "number" && Number.isFinite(value) ? Math.max(1, Math.floor(value)) : fallback;
 }
 
-const listed = (value: unknown) => (Array.isArray(value) ? value : []);
-
 /**
  * What cut a trace the graph marks truncated, which it does whether its symbol or hop budget filled, the walk
  * reached its depth, or it withheld a dispatch fanout of 12 or more implementations: a full budget, else the depth
  * if the walk reached it, else that fanout, which only `complete` follows.
  */
 export function traceCut(
-	trace: Record<string, unknown>,
+	trace: Trace,
 	budget: number,
 	depth: number,
 ): "maxNodes" | "maxDepth" | "complete" | undefined {
-	if (trace.truncated !== true) return undefined;
-	const reached = listed(trace.reached);
-	if (reached.length >= budget || listed(trace.hops).length >= budget * HOPS_PER_NODE) return "maxNodes";
-	return reached.some((item) => Number(object(item)?.depth) >= depth) ? "maxDepth" : "complete";
+	if (!trace.truncated) return undefined;
+	if (trace.reached.length >= budget || trace.hops.length >= budget * HOPS_PER_NODE) return "maxNodes";
+	return trace.reached.some((item) => item.depth !== undefined && item.depth >= depth) ? "maxDepth" : "complete";
 }
 
 // The bound to raise for more of a truncated trace. A path search follows maxDepth alone, unless the graph says a
@@ -229,8 +221,10 @@ function traceLimit(request: Record<string, unknown>, root: Record<string, unkno
 		const reason = object(next)?.reason;
 		return typeof reason === "string" && !reason.includes("maxDepth") ? "complete" : "maxDepth";
 	}
+	const trace = traceOf(root);
 	return (
-		traceCut({ ...root, truncated: true }, traceBound(request.maxNodes, 12), traceBound(request.maxDepth, 3)) ??
+		(trace &&
+			traceCut({ ...trace, truncated: true }, traceBound(request.maxNodes, 12), traceBound(request.maxDepth, 3))) ??
 		"maxNodes"
 	);
 }
@@ -271,7 +265,7 @@ export async function normalizeResult(
 	ranges: RangeIndex,
 	paths?: PathMapper,
 ): Promise<GraphResult> {
-	const root = object(object(upstreamValue)?.result) ?? object(upstreamValue) ?? {};
+	const root = resultOf(upstreamValue) ?? {};
 	const linesByFile = await evidenceLines(root, paths?.project ?? process.cwd(), paths?.repository);
 	const type = typeof root.type === "string" ? root.type : String(request.type ?? "result");
 	const nodes = new Map<string, GraphNode>();

@@ -19,7 +19,7 @@ import {
 import { fromHandle, toHandle, type GraphNode, type GraphResult } from "./model.ts";
 import type { PathMapper } from "./paths.ts";
 import { APIExitError, closeAPI, processOf, untilExit } from "./api.ts";
-import { projectFiles, sourceFileNames, type Project } from "./project.ts";
+import { configFiles, sourceFileNames, type ParsedConfig, type Project } from "./project.ts";
 import {
 	graphKind,
 	indexDeclarations,
@@ -36,6 +36,11 @@ export interface ReferenceIndex {
 	 * the module `name` is, for a namespace re-export such as `export * as Accordion from "./parts"`.
 	 */
 	reexport(file: string, name: string): Promise<{ file: string; name: string } | { namespace: string } | undefined>;
+	/**
+	 * Every file the project's program loads outside node_modules, and its config's options. `candidates` are files the
+	 * program may not know exist yet, such as one created after the import that names it.
+	 */
+	program(candidates: string[]): Promise<{ files: Set<string>; options: ParsedConfig["options"] }>;
 	close(): Promise<void>;
 }
 
@@ -147,8 +152,10 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 	let api = new API({ cwd: project.root });
 	const stamps = new Map<string, string>();
 	// Every file the program has loaded, so one only imported is seen when it changes, goes or comes back. A file
-	// outside the config's roots that an import couldn't resolve until it was created isn't: a restart finds it.
+	// outside the config's roots that an import couldn't resolve until it was created isn't, unless `program` names it.
 	const known = new Set<string>();
+	let loaded = new Set<string>();
+	let options: ParsedConfig["options"] = {};
 	let snapshot: Snapshot | undefined;
 	let sequence: Promise<unknown> = Promise.resolve();
 	let closed = false;
@@ -157,7 +164,9 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 	// and send TypeScript only what changed.
 	const refresh = async (): Promise<Snapshot> => {
 		if (closed) throw new Error("Reference index is closed");
-		const roots = await projectFiles(project, api);
+		const parsed = await api.parseConfigFile(project.tsconfig);
+		options = parsed.options;
+		const roots = configFiles(parsed);
 		const current = await stampsOf(new Set([...roots, ...known]));
 		const created = [...current.keys()].filter((file) => !stamps.has(file));
 		const changed = [...current.keys()].filter((file) => stamps.has(file) && stamps.get(file) !== current.get(file));
@@ -173,15 +182,17 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 					// Without this a changed project keeps serving its old program.
 					ensurePrograms: true,
 				})
-			: await api.createSnapshot({ openProjects: [project.tsconfig], openFiles: created });
+			: await api.createSnapshot({
+					openProjects: [project.tsconfig],
+					openFiles: created.filter((file) => roots.has(file)),
+				});
 		// Record the files only once TypeScript has them, so a failed update is retried next time: those compared now,
 		// and any the program has just started loading.
-		const loaded = await sourceFileNames(snapshot);
+		loaded = await sourceFileNames(snapshot);
 		for (const file of loaded) known.add(file);
 		const added = await stampsOf([...loaded].filter((file) => !current.has(file)));
 		stamps.clear();
-		for (const [file, stamp] of [...current, ...added])
-			if (roots.has(file) || loaded.has(file)) stamps.set(file, stamp);
+		for (const [file, stamp] of [...current, ...added]) stamps.set(file, stamp);
 		// An update that changes nothing can return the snapshot it was given.
 		if (previous && previous !== snapshot) {
 			api.clearSourceFileCache();
@@ -351,6 +362,12 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 					edges: [],
 					sections: { symbol: name, declaration },
 				};
+			}),
+		program: (candidates) =>
+			serially(async () => {
+				for (const file of candidates) known.add(file);
+				await refresh();
+				return { files: loaded, options };
 			}),
 		reexport: (file, name) =>
 			serially(async () => {

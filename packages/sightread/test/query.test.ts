@@ -10,6 +10,7 @@ import type { GraphClient, QueryResult } from "../src/upstream.ts";
 const values = [{ result: { type: "lookup", hits: [] }, audit: "keep" }, [{ type: "text", text: "second" }]];
 const ranges: RangeIndex = {
 	declarations: async () => undefined,
+	parse: async () => [],
 	rangesFor: async () => undefined,
 	exportedFor: async () => false,
 	close: async () => {},
@@ -528,7 +529,11 @@ const usedBy = (dependents: unknown[]): GraphClient => ({
 	...client,
 	query: async (request) => ({
 		value: {
-			result: { type: request.type, nodes: [{ ...symbol("a.ts#first:function"), dependedOnBy: dependents }] },
+			result: {
+				type: request.type,
+				nodes: [{ ...symbol("a.ts#first:function"), dependedOnBy: dependents }],
+				unknown: [],
+			},
 		},
 		isError: false,
 	}),

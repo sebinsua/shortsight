@@ -7,7 +7,6 @@ import {
 	HOPS_PER_NODE,
 	inheritRequest,
 	normalizeResult,
-	object,
 	traceBound,
 	traceCut,
 	type GraphResult,
@@ -17,6 +16,7 @@ import { createPaths } from "./paths.ts";
 import type { RangeIndex } from "./ranges.ts";
 import type { ReferenceIndex } from "./references.ts";
 import { renderText } from "./render.ts";
+import { detailsOf, traceOf, type GraphSymbol, type Hop, type Trace } from "./response.ts";
 import { traceRefusal, unindexed, withUnindexed } from "./unindexed.ts";
 import type { GraphClient } from "./upstream.ts";
 
@@ -112,15 +112,12 @@ interface TraceAnswer {
 	raise?: string;
 }
 
-const records = (value: unknown): Record<string, unknown>[] =>
-	Array.isArray(value) ? value.flatMap((item) => (object(item) ? [object(item)!] : [])) : [];
-const traceOf = (value: unknown) => object(object(value)?.result) ?? object(value);
-const rawSymbol = (handle: string) => {
+const rawSymbol = (handle: string): GraphSymbol | undefined => {
 	const parsed = fromHandle(handle);
 	return parsed ? { id: handle, ...parsed } : undefined;
 };
 // Sub-traces start at different depths, so the same hop is matched without its depth.
-const hopKey = ({ depth: _depth, ...hop }: Record<string, unknown>) => JSON.stringify(hop);
+const hopKey = ({ depth: _depth, ...hop }: Hop) => JSON.stringify(hop);
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
 
 // Run `run` on each item, at most `limit` at a time, keeping their order.
@@ -154,9 +151,9 @@ async function reverseTrace(
 	const limit = complete ? Infinity : traceBound(request.maxNodes, TRACE_LIMIT);
 	const depthAsked = typeof request.maxDepth === "number";
 	const maxDepth = complete ? Infinity : Math.min(TRACE_MAX_DEPTH, traceBound(request.maxDepth, TRACE_DEPTH));
-	let start: Record<string, unknown> | undefined;
+	let start: GraphSymbol | undefined;
 	let walk: Walk;
-	let rest: Record<string, unknown> = {};
+	let rest: Partial<Trace> = {};
 	if (nodeless) {
 		if (!context.references || !paths) return undefined;
 		start = rawSymbol(String(request.from));
@@ -165,12 +162,12 @@ async function reverseTrace(
 		const budget = budgetFor(limit);
 		const { value } = await context.client.query({ ...request, maxNodes: budget, maxDepth });
 		const trace = traceOf(value);
-		if (!trace || !Array.isArray(trace.reached)) return { value };
+		if (!trace) return { value };
 		const { reached: found, hops: walked, start: from, steps: _steps, truncated: _truncated, ...other } = trace;
-		start = object(from);
+		start = from;
 		rest = other;
 		const why = traceCut(trace, budget, maxDepth);
-		walk = cut(records(found), records(walked), String(start?.id), limit, why === "maxNodes");
+		walk = cut(found, walked, start?.id, limit, why === "maxNodes");
 		walk.withheld = why === "complete";
 		walk.deeper = why === "maxDepth";
 	}
@@ -208,8 +205,8 @@ async function reverseTrace(
 }
 
 interface Walk {
-	reached: Record<string, unknown>[];
-	hops: Record<string, unknown>[];
+	reached: GraphSymbol[];
+	hops: Hop[];
 	/** Symbols were left out, by the limit or the graph's budget. */
 	capped: boolean;
 	/** Direct users were left out. */
@@ -226,19 +223,13 @@ interface Walk {
 
 // Keep the nearest symbols up to the limit, as the graph's own walk would, and the hops between them. A walk the
 // graph's budget cut found every direct user unless they alone filled it, since it finds them first.
-function cut(
-	found: Record<string, unknown>[],
-	walked: Record<string, unknown>[],
-	start: string,
-	limit: number,
-	budgetCut: boolean,
-): Walk {
+function cut(found: GraphSymbol[], walked: Hop[], start: string | undefined, limit: number, budgetCut: boolean): Walk {
 	const reached = found.toSorted((a, b) => Number(a.depth) - Number(b.depth)).slice(0, limit);
-	const ids = new Set([start, ...reached.map((symbol) => String(symbol.id))]);
+	const ids = new Set([start, ...reached.map((symbol) => symbol.id)]);
 	const direct = found.filter((symbol) => symbol.depth === 1).length;
 	return {
 		reached,
-		hops: walked.filter((hop) => ids.has(String(hop.from)) && ids.has(String(hop.to))),
+		hops: walked.filter((hop) => ids.has(hop.from) && ids.has(hop.to)),
 		capped: budgetCut || found.length > limit,
 		// A budget that ran out before the walk got past its direct users, by symbols or by hops, may have missed some.
 		directCapped:
@@ -263,8 +254,8 @@ async function fromReferences(
 	const { limit, maxDepth, depthAsked, complete } = bounds;
 	const start = String(request.from);
 	const depth = new Map<string, number>();
-	const symbols = new Map<string, Record<string, unknown>>();
-	const hops = new Map<string, Record<string, unknown>>();
+	const symbols = new Map<string, GraphSymbol>();
+	const hops = new Map<string, Hop>();
 	const lines = new Map<string, string[] | undefined>();
 	let skipped = 0;
 	let refs: Awaited<ReturnType<NonNullable<QueryContext["references"]>["query"]>>;
@@ -305,7 +296,7 @@ async function fromReferences(
 		if (request.focus === "execution" ? kind === "type_ref" : request.focus === "types" && kind !== "type_ref")
 			continue;
 		depth.set(caller, 1);
-		if (!symbols.has(caller)) symbols.set(caller, { ...(rawSymbol(caller) ?? { id: caller }), depth: 1 });
+		if (!symbols.has(caller)) symbols.set(caller, { ...rawSymbol(caller)!, depth: 1 });
 		const hop = {
 			from: caller,
 			to: start,
@@ -313,7 +304,7 @@ async function fromReferences(
 			depth: 1,
 			evidence: {
 				file,
-				startLine: node.line,
+				startLine: node.line!,
 				startCol: byte(node.col!),
 				endLine: node.line,
 				endCol: byte(node.endCol!),
@@ -357,26 +348,23 @@ async function fromReferences(
 			if (why === "maxNodes") budgetCut = true;
 			if (why === "complete") withheld = true;
 			if (why === "maxDepth") deeper = true;
-			for (const symbol of records(trace.reached)) {
+			for (const symbol of trace.reached) {
 				const level = Number(symbol.depth) + 1;
-				if (typeof symbol.id !== "string" || symbol.id === start || (depth.get(symbol.id) ?? Infinity) <= level)
-					continue;
+				if (symbol.id === start || (depth.get(symbol.id) ?? Infinity) <= level) continue;
 				depth.set(symbol.id, level);
 				symbols.set(symbol.id, { ...symbol, depth: level });
 			}
-			for (const hop of records(trace.hops)) hops.set(hopKey(hop), hop);
+			for (const hop of trace.hops) hops.set(hopKey(hop), hop);
 		}
 	}
 	// At depth one there are no traces past the direct users, so ask once whether any of them is used in turn.
 	if (maxDepth === 1 && callers.length)
 		deeper = await context.client
 			.query({ type: "details", handles: callers, neighbors: true, neighborLimit: 1 })
-			.then(({ value }) =>
-				records(traceOf(value)?.nodes).some((node) => Array.isArray(node.dependedOnBy) && node.dependedOnBy.length > 0),
-			)
+			.then(({ value }) => (detailsOf(value)?.nodes ?? []).some((node) => !!node.dependedOnBy?.length))
 			.catch(() => false);
 	// A hop is one level past the symbol it reaches, as in the graph's walk.
-	const walked = [...hops.values()].map((hop) => ({ ...hop, depth: (depth.get(String(hop.to)) ?? 0) + 1 }));
+	const walked = [...hops.values()].map((hop) => ({ ...hop, depth: (depth.get(hop.to) ?? 0) + 1 }));
 	// Its direct users come from references, which the graph's budget can't cut.
 	return {
 		...cut([...symbols.values()], walked, start, limit, budgetCut),

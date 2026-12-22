@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { join, relative, sep } from "node:path";
+import { runDiff } from "../diff/index.ts";
 import { nestedProjects, projectFiles, type Project } from "../project.ts";
 import { createPaths } from "../paths.ts";
 import { runQuery } from "../query.ts";
@@ -14,13 +15,14 @@ import { serverPaths } from "./paths.ts";
 import { projectSignature } from "./signature.ts";
 
 interface Message {
-	type: "ping" | "stop" | "help" | "query" | "values";
+	type: "ping" | "stop" | "help" | "query" | "diff";
 	requests?: Record<string, unknown>[];
 	json?: boolean;
 	mode?: "text" | "json" | "raw";
 	in?: string;
 	color?: boolean;
 	cwd?: string;
+	base?: string;
 	quietOnly?: boolean;
 }
 
@@ -32,13 +34,15 @@ function duration(name: string, fallback: number): number {
 /** Run until stopped, idle, or the project disappears. */
 export async function runDaemon(project: Project): Promise<void> {
 	if (process.env.SIGHTREAD_DAEMON_FAIL === "1") throw new Error("test daemon startup failure");
+	// Set when a Git hook starts the server, these would point its own Git commands at that hook's state from then on.
+	for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX"])
+		delete process.env[name];
 	const paths = serverPaths(project);
 	mkdirSync(paths.directory, { recursive: true });
 	// Held until this process exits, so only this daemon ever creates or removes the project's socket: a
 	// second one started beside it stops here.
 	if (!(await holdLock(paths.lock))) throw new Error("another server holds this project's lock");
 	if (process.env.SIGHTREAD_DAEMON_START_DELAY_MS) await sleep(duration("SIGHTREAD_DAEMON_START_DELAY_MS", 0));
-	const startedAt = Date.now();
 	const signature = await projectSignature(project);
 	const client = await startGraphClient(project, { stderr: 2, cacheDirectory: join(paths.directory, "ttsc-cache") });
 	// The graph covers sibling packages in the same repository, so their ranges are read too.
@@ -46,7 +50,7 @@ export async function runDaemon(project: Project): Promise<void> {
 	const fileCount = projectFiles(project).then((files) => files.size);
 	const references = createReferenceIndex(project);
 	const nested = nestedProjects(project);
-	let lastUsed = startedAt;
+	let lastUsed = Date.now();
 	let active = 0;
 	let closing = false;
 	let finishActive: (() => void) | undefined;
@@ -108,7 +112,7 @@ export async function runDaemon(project: Project): Promise<void> {
 			let value: unknown;
 			switch (message.type) {
 				case "ping":
-					value = { signature, pid: process.pid, project: project.root, lastUsed, startedAt, active: active - 1 };
+					value = { signature, pid: process.pid, project: project.root, lastUsed, active: active - 1 };
 					break;
 				case "stop":
 					value = message.quietOnly && active > 1 ? false : null;
@@ -154,8 +158,11 @@ export async function runDaemon(project: Project): Promise<void> {
 						},
 					);
 					break;
-				case "values":
-					value = (await client.batch(message.requests ?? [])).map((result) => result.value);
+				case "diff":
+					value = await runDiff({ project, client, ranges, references }, message.base, {
+						json: message.json === true,
+						color: message.color === true,
+					});
 					break;
 				default:
 					throw new Error("unknown server message");

@@ -48,15 +48,18 @@ export interface SymbolRef {
 	line?: number;
 }
 
-export interface RangeIndex {
+export interface Parser {
+	parse(fileName: string, text: string): Promise<Declaration[]>;
+}
+
+export interface RangeIndex extends Parser {
 	declarations(file: string): Promise<Declaration[] | undefined>;
 	rangesFor(ref: SymbolRef): Promise<Array<{ start: number; end: number }> | undefined>;
 	exportedFor(ref: SymbolRef): Promise<boolean>;
 	close(): Promise<void>;
 }
 
-export interface DeclarationParser {
-	parse(fileName: string, text: string): Promise<Declaration[]>;
+export interface DeclarationParser extends Parser {
 	close(): Promise<void>;
 }
 
@@ -224,6 +227,11 @@ export function createRangeIndex(root: string, options: { maxFiles?: number; wit
 		}
 	};
 	return {
+		async parse(fileName, text) {
+			if (closed) throw new Error("Range index is closed");
+			parser ??= createDeclarationParser();
+			return parser.parse(fileName, text);
+		},
 		declarations,
 		async rangesFor(ref) {
 			const matches = await matching(ref);

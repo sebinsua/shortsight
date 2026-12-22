@@ -1,7 +1,8 @@
 // Resolve request names to graph handles in one lookup batch.
-import { fromHandle, object } from "./model.ts";
+import { fromHandle } from "./model.ts";
 import type { PathMapper } from "./paths.ts";
 import { handleFor, type Declaration } from "./ranges.ts";
+import { hitsOf } from "./response.ts";
 import type { GraphClient } from "./upstream.ts";
 
 const fields: Record<string, string[]> = { details: ["handles"], trace: ["from", "to"], references: ["symbol"] };
@@ -81,6 +82,9 @@ function qualified(value: string): [file: string, name: string] | undefined {
 	return match && !fromHandle(value) ? [match[1], match[2]] : undefined;
 }
 
+// The handles a lookup found.
+const handlesIn = (value: unknown) => hitsOf(value).flatMap(({ id }) => (fromHandle(id) ? [id] : []));
+
 /** Replace bare names in handle fields before sending requests upstream. */
 export async function resolveNamesSettled(
 	client: GraphClient,
@@ -134,14 +138,7 @@ export async function resolveNamesSettled(
 	const lookups = await client.batch(
 		queries.map((query) => ({ type: "lookup", query, limit: qualifiedQueries.has(query) ? 200 : 10 })),
 	);
-	const hitsFor = (query: string): string[] => {
-		const result = object(object(lookups[queries.indexOf(query)].value)?.result);
-		const hits = Array.isArray(result?.hits) ? result.hits : [];
-		return hits.flatMap((hit) => {
-			const id = object(hit)?.id;
-			return typeof id === "string" && fromHandle(id) ? [id] : [];
-		});
-	};
+	const hitsFor = (query: string) => handlesIn(lookups[queries.indexOf(query)].value);
 	const resolved = new Map<string, string | Error>();
 	// Each name resolves on its own, together, so the graph checks for changes once for the lookups a re-export needs.
 	await Promise.all(
@@ -165,18 +162,12 @@ export async function resolveNamesSettled(
 					// Qualify the query by file, so a common name's other hits can't crowd the declaration out.
 					const query = `${paths?.toProjectPath(declared.file) ?? declared.file}#${declared.name}`;
 					const [lookup] = await client.batch([{ type: "lookup", query, limit: 200 }]);
-					const hits = object(object(lookup.value)?.result)?.hits;
-					exact = (Array.isArray(hits) ? hits : [])
-						.flatMap((hit) => {
-							const id = object(hit)?.id;
-							return typeof id === "string" && fromHandle(id) ? [id] : [];
-						})
-						.filter(
-							(handle) =>
-								named(declared.name)(handle) &&
-								(fromHandle(paths?.toRepositoryHandle(handle) ?? handle)?.file === declared.file ||
-									fromHandle(handle)?.file === declared.file),
-						);
+					exact = handlesIn(lookup.value).filter(
+						(handle) =>
+							named(declared.name)(handle) &&
+							(fromHandle(paths?.toRepositoryHandle(handle) ?? handle)?.file === declared.file ||
+								fromHandle(handle)?.file === declared.file),
+					);
 				}
 			}
 			// A name the graph doesn't use is found in the file of what it's declared in: a member the graph keeps no node

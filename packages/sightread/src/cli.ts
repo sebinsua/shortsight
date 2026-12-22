@@ -3,7 +3,6 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runDiff } from "./diff/index.ts";
 import { DiscoveryError, findProject, type Project } from "./project.ts";
 import {
 	connect,
@@ -13,7 +12,6 @@ import {
 	stopAllServers,
 	stopServer,
 } from "./server/client.ts";
-import { runDaemon } from "./server/daemon.ts";
 
 const usage = `sightread [--cwd DIR] [--in DIR] [--json | --raw] '<JSON request or array>'
 sightread [--cwd DIR] [--json] diff [base]
@@ -123,6 +121,8 @@ async function query(
 
 async function main(args: string[]): Promise<string> {
 	if (args[0] === "--daemon" && args.length === 3) {
+		// Loaded only here: it brings in TypeScript and the graph client, which a command that asks a server never uses.
+		const { runDaemon } = await import("./server/daemon.ts");
 		await runDaemon({ root: args[1], tsconfig: args[2] });
 		return "";
 	}
@@ -164,7 +164,7 @@ async function main(args: string[]): Promise<string> {
 	}
 	if (positionals[0] === "diff") {
 		if (positionals.length > 2 || raw || within) throw new Error("usage: sightread [--cwd DIR] [--json] diff [base]");
-		return runDiff(await findProject(cwd), positionals[1], {
+		return (await connect(await findProject(cwd))).diff(positionals[1], {
 			json,
 			color: !json && !!process.stdout.isTTY && process.env.NO_COLOR === undefined,
 		});
