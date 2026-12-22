@@ -437,6 +437,29 @@ test("a sibling file created after the import that names it is part of the proje
 	expect(await f.run()).toContain("lib/shared.ts  (new file)\n  1-1  shared  added");
 }, 30_000);
 
+test("a line full of escapes doesn't stall a diff", async () => {
+	const escapes = `const pattern = /'${"\\\\d".repeat(40)}/; render();\n`;
+	const f = fixture({
+		"client/src/api.ts": "export function render() { return 1; }\n",
+		"client/src/use.test.ts": `import { render } from "./api";\n${escapes}`,
+	});
+	f.put("client/src/api.ts", "export function render() { return 2; }\n");
+	expect(await f.run()).toContain("render on line 2");
+}, 30_000);
+
+test("a name that only appears once a line's strings are removed is no test site", async () => {
+	const f = fixture({
+		"client/src/api.ts": "export function render() { return 1; }\nexport function getUser() { return 1; }\n",
+		"client/src/api.test.ts":
+			'import { render } from "./api";\nexpect(render()).toMatch(/get" "User/);\nexpect("").not.toMatch(/\\"render\\"/);\n',
+	});
+	f.put("client/src/api.ts", "export function render() { return 2; }\nexport function getUser() { return 2; }\n");
+	const output = await f.run();
+	expect(output).toContain("render on line 2");
+	expect(output).not.toContain("getUser on line");
+	expect(output).not.toContain("line 3");
+}, 30_000);
+
 test("edited overloads and merged interfaces each keep every range", async () => {
 	const base =
 		[

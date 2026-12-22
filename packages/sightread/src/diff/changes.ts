@@ -2,6 +2,7 @@
 import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
+import { eachLimited } from "../concurrency.ts";
 import type { GraphNode } from "../model.ts";
 import { graphKind } from "../naming.ts";
 import { handleFor, indexedDeclarations, type Declaration, type Parser } from "../ranges.ts";
@@ -59,6 +60,15 @@ export async function matchChanges(
 	const current = new Map<string, Declaration[]>();
 	let nonTs = 0;
 	let outside = 0;
+	// Read together, since each takes a Git command of its own; the loop below finds them ready, or how reading failed.
+	const based = git.files.filter(
+		(file) =>
+			isTypeScript(file.path) &&
+			file.status !== "untracked" &&
+			file.status !== "added" &&
+			!git.projectPath(file.path).outside,
+	);
+	await eachLimited(based, 8, (file) => git.baseText(file.oldPath ?? file.path).catch(() => undefined));
 	for (const file of git.files) {
 		const local = git.projectPath(file.path);
 		// A file outside the project's directory is still the project's when its program loads it, as the graph's

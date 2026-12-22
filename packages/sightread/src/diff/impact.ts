@@ -140,47 +140,70 @@ function projectFile(git: GitChanges, project: Project, file: string, inProgram:
 	return inProgram(absolute) ? relative(realpathSync(project.root), absolute).split(sep).join("/") : undefined;
 }
 
-async function relevantHits(
+// A string ends at its first quote that isn't escaped, or where they all are, as in a regular expression, at the last.
+// Each character matches one way only, so a long run of escapes can't make this take exponential time.
+const strings = /(['"`])(?:(?:\\.|(?!\1)[^\\\r\n])*\1|.*\1)/g;
+const lastPart = (name: string) => name.split(".").at(-1)!;
+
+/** A line of the project's code that holds a changed symbol's name. */
+interface Site {
+	file: string;
+	line: number;
+	text: string;
+	/** Its whole file. */
+	source: string;
+}
+
+// Every line that may name a changed symbol, other than imports, found once for them all.
+async function findSites(
 	git: GitChanges,
 	project: Project,
+	changed: ChangedSymbol[],
+	inProgram: (absolute: string) => boolean,
+): Promise<Site[]> {
+	const sites: Site[] = [];
+	for (const [path, lines] of await git.grep(changed.map(({ node }) => lastPart(node.name)))) {
+		const file = projectFile(git, project, path, inProgram);
+		if (!file) continue;
+		const source = await readFile(join(project.root, file), "utf8").catch(() => undefined);
+		if (source === undefined) continue;
+		const texts = source.split("\n");
+		for (const line of lines) {
+			const text = texts[line - 1] ?? "";
+			if (/^\s*(?:import\b|export\b[^\n]*\bfrom\b)/.test(text)) continue;
+			sites.push({ file, line, text, source });
+		}
+	}
+	return sites;
+}
+
+// The sites that name one symbol, in files that import its own.
+function relevantHits(
+	git: GitChanges,
 	item: ChangedSymbol,
 	includeOwnFile: boolean,
 	config: ImportPaths,
-	inProgram: (absolute: string) => boolean,
-): Promise<Array<{ file: string; line: number }>> {
-	// Each hit by its path relative to the project.
-	const hits = await git.grep(item.node.name.split(".").at(-1)!);
-	const sources = new Map<string, string>();
-	const relevant: Array<{ file: string; line: number }> = [];
-	for (const hit of hits) {
-		const file = projectFile(git, project, hit.file, inProgram);
-		if (!file || !/\.(?:ts|tsx|mts|cts)$/.test(file)) continue;
-		if (file === item.node.file && !includeOwnFile) continue;
-		let source = sources.get(file);
-		if (source === undefined) {
-			try {
-				source = await readFile(join(project.root, file), "utf8");
-			} catch {
-				continue;
-			}
-			sources.set(file, source);
+	sites: Site[],
+): Site[] {
+	const name = lastPart(item.node.name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const word = new RegExp(`(?<![\\w$])${name}(?![\\w$])`);
+	// Without its strings, a line can hold a name it never did, as `"get" + "User"` does, so the line itself has to too.
+	const written = new RegExp(`(?<!\\w)${name}(?!\\w)`);
+	const target =
+		item.node.status === "moved" && item.file.oldPath
+			? (git.projectPath(item.file.oldPath).path ?? item.node.file)
+			: item.node.file;
+	const imports = new Map<string, boolean>();
+	return sites.filter(({ file, text, source }) => {
+		if (!written.test(text)) return false;
+		if (file === item.node.file) {
+			if (!includeOwnFile) return false;
+		} else {
+			if (!imports.has(file)) imports.set(file, importsFile(source, file, target, config));
+			if (!imports.get(file)) return false;
 		}
-		const target =
-			item.node.status === "moved" && item.file.oldPath
-				? (git.projectPath(item.file.oldPath).path ?? item.node.file)
-				: item.node.file;
-		if (file !== item.node.file && !importsFile(source, file, target, config)) continue;
-		const text = source.split("\n")[hit.line - 1] ?? "";
-		if (/^\s*(?:import\b|export\b[^\n]*\bfrom\b)/.test(text)) continue;
-		const code = text.replace(/(['"`])(?:\\.|(?!\1).)*\1/g, "");
-		const name = item.node.name
-			.split(".")
-			.at(-1)!
-			.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-		if (!new RegExp(`(?<![\\w$])${name}(?![\\w$])`).test(code)) continue;
-		relevant.push({ file, line: hit.line });
-	}
-	return relevant;
+		return word.test(text.replace(strings, ""));
+	});
 }
 
 type Lookup = {
@@ -382,23 +405,21 @@ async function graphChains(input: {
 
 async function deletedCallers(input: {
 	git: GitChanges;
-	project: Project;
-	parser: Parser;
+	/** The deleted and moved symbols to look for. */
+	gone: ChangedSymbol[];
 	changed: ChangedSymbol[];
 	getDeclarations: Lookup["getDeclarations"];
 	nodeFor: Lookup["nodeFor"];
 	callerMap: Map<string, GraphNode>;
 	chains: Impact["chains"];
 	config: ImportPaths;
-	inProgram: (absolute: string) => boolean;
+	sites: Site[];
 }) {
-	const { git, project, parser, changed, getDeclarations, nodeFor, callerMap, chains, config, inProgram } = input;
+	const { git, gone, changed, getDeclarations, nodeFor, callerMap, chains, config, sites } = input;
 	const changedHandles = new Set(changed.map(({ node }) => node.handle));
-	for (const item of changed.filter(({ node }) => node.status === "deleted" || node.status === "moved")) {
-		const old = await git.baseText(item.file.oldPath ?? item.file.path);
-		if (!old || !searchable(item, await parser.parse(item.node.file, old))) continue;
+	for (const item of gone) {
 		const found = new Set<string>();
-		for (const hit of await relevantHits(git, project, item, nodeStatusOwnFile(item), config, inProgram)) {
+		for (const hit of relevantHits(git, item, nodeStatusOwnFile(item), config, sites)) {
 			const local = { path: hit.file };
 			const decl = (await getDeclarations(local.path))
 				.filter(({ start, end }) => start <= hit.line && hit.line <= end)
@@ -422,24 +443,16 @@ function nodeStatusOwnFile(item: ChangedSymbol): boolean {
 	return item.node.status === "deleted" && !item.node.name.includes(".");
 }
 
-async function testSites(input: {
+function testSites(input: {
 	git: GitChanges;
-	project: Project;
-	parser: Parser;
 	changed: ChangedSymbol[];
-	getDeclarations: Lookup["getDeclarations"];
 	testMap: Map<string, GraphNode & { byName?: true }>;
 	config: ImportPaths;
-	inProgram: (absolute: string) => boolean;
+	sites: Site[];
 }) {
-	const { git, project, parser, changed, getDeclarations, testMap, config, inProgram } = input;
+	const { git, changed, testMap, config, sites } = input;
 	for (const item of changed) {
-		const declarations =
-			item.node.status === "deleted"
-				? await parser.parse(item.node.file, (await git.baseText(item.file.oldPath ?? item.file.path)) ?? "")
-				: await getDeclarations(item.node.file);
-		if (!searchable(item, declarations)) continue;
-		for (const hit of await relevantHits(git, project, item, false, config, inProgram)) {
+		for (const hit of relevantHits(git, item, false, config, sites)) {
 			const local = { path: hit.file };
 			if (!testFile(local.path)) continue;
 			const key = `${local.path}:${hit.line}:${item.node.name}`;
@@ -473,19 +486,21 @@ export async function collectImpact(
 	const config = importPaths(project, options);
 	await graphChains({ traced: queried.traced, changed, notes, callerMap, testMap, chains, nodeFor });
 	const { inProgram } = matched;
-	await deletedCallers({
-		git,
-		project,
-		parser,
-		changed,
-		getDeclarations,
-		nodeFor,
-		callerMap,
-		chains,
-		config,
-		inProgram,
-	});
-	await testSites({ git, project, parser, changed, getDeclarations, testMap, config, inProgram });
+	const searchableBefore = async (item: ChangedSymbol) => {
+		const old = await git.baseText(item.file.oldPath ?? item.file.path);
+		return !!old && searchable(item, await parser.parse(item.node.file, old));
+	};
+	const gone: ChangedSymbol[] = [];
+	const tested: ChangedSymbol[] = [];
+	for (const item of changed) {
+		const { status, file } = item.node;
+		const before = (status === "deleted" || status === "moved") && (await searchableBefore(item));
+		if (before) gone.push(item);
+		if (status === "deleted" ? before : searchable(item, await getDeclarations(file))) tested.push(item);
+	}
+	const sites = await findSites(git, project, [...gone, ...tested], inProgram);
+	await deletedCallers({ git, gone, changed, getDeclarations, nodeFor, callerMap, chains, config, sites });
+	testSites({ git, changed: tested, testMap, config, sites });
 	const tests = [...testMap.values()].toSorted((a, b) => a.file.localeCompare(b.file) || a.site!.start - b.site!.start);
 	if (tests.length > 200) notes.push(`... ${tests.length - 200} more direct test sites`);
 	return {

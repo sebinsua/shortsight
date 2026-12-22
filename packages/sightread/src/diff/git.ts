@@ -21,12 +21,12 @@ export const isTypeScript = (file: string) => /\.(?:ts|tsx|mts|cts)$/.test(file)
 // Git can run what the repository's config names, such as a filter, so a command that doesn't finish is stopped.
 const GIT_TIMEOUT = 60_000;
 
-async function git(cwd: string, args: string[]): Promise<string> {
+async function git(cwd: string, args: string[], maxBuffer = 32 * 1024 * 1024): Promise<string> {
 	try {
 		const { stdout } = await runFile("git", ["-c", "core.quotePath=false", ...args], {
 			cwd,
 			encoding: "utf8",
-			maxBuffer: 32 * 1024 * 1024,
+			maxBuffer,
 			timeout: GIT_TIMEOUT,
 			killSignal: "SIGKILL",
 		});
@@ -64,7 +64,8 @@ export interface GitChanges {
 	project: string;
 	files: GitFile[];
 	baseText(file: string): Promise<string | undefined>;
-	grep(name: string): Promise<Array<{ file: string; line: number }>>;
+	/** The lines of each file, by path from the repository root, that hold any of `names` as a word. */
+	grep(names: string[]): Promise<Map<string, Set<number>>>;
 	projectPath(file: string): { path?: string; outside: boolean };
 }
 
@@ -151,9 +152,12 @@ export async function readGitChanges(projectRoot: string, base?: string): Promis
 			? { outside: true }
 			: { path: local, outside: false };
 	};
-	const names = (await git(repository, ["diff", ...plainDiff, "--name-status", "-z", "-M", revision, "--"])).split(
-		"\0",
-	);
+	const [named, untracked, patch] = await Promise.all([
+		git(repository, ["diff", ...plainDiff, "--name-status", "-z", "-M", revision, "--"]),
+		git(repository, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"]),
+		git(repository, ["diff", ...plainDiff, "-U0", "-M", revision, "--", ...types]),
+	]);
+	const names = named.split("\0");
 	const files: GitFile[] = [];
 	for (let index = 0; index < names.length && names[index];) {
 		const status = names[index++];
@@ -163,12 +167,9 @@ export async function readGitChanges(projectRoot: string, base?: string): Promis
 		else files.push({ path: old, status: status === "A" ? "added" : status === "D" ? "deleted" : "edited", hunks: [] });
 	}
 	const tracked = new Set(files.map((file) => file.path));
-	for (const file of (await git(repository, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"])).split(
-		"\0",
-	)) {
+	for (const file of untracked.split("\0")) {
 		if (file && !tracked.has(file)) files.push({ path: path(file), status: "untracked", hunks: [] });
 	}
-	const patch = await git(repository, ["diff", ...plainDiff, "-U0", "-M", revision, "--", ...types]);
 	let current: GitFile | undefined;
 	for (const line of patch.split("\n")) {
 		if (line.startsWith("+++ b/") || line.startsWith('+++ "b/'))
@@ -185,6 +186,17 @@ export async function readGitChanges(projectRoot: string, base?: string): Promis
 				});
 		}
 	}
+	const readBase = async (file: string) => {
+		try {
+			return await git(repository, ["show", `${revision}:${file}`]);
+		} catch (error) {
+			// Git exiting with an error means the base doesn't have the file. A Git that was stopped, overflowed its
+			// output or never ran isn't an answer of absence.
+			if (typeof (error as { code?: unknown }).code === "number") return undefined;
+			throw error;
+		}
+	};
+	const baseTexts = new Map<string, Promise<string | undefined>>();
 	return {
 		repository,
 		base: revision,
@@ -193,38 +205,29 @@ export async function readGitChanges(projectRoot: string, base?: string): Promis
 		project,
 		files,
 		projectPath,
-		async baseText(file) {
-			try {
-				return await git(repository, ["show", `${revision}:${file}`]);
-			} catch (error) {
-				// Git exiting with an error means the base doesn't have the file. A Git that was stopped, overflowed its
-				// output or never ran isn't an answer of absence.
-				if (typeof (error as { code?: unknown }).code === "number") return undefined;
-				throw error;
-			}
+		baseText(file) {
+			let text = baseTexts.get(file);
+			if (!text) baseTexts.set(file, (text = readBase(file)));
+			return text;
 		},
-		async grep(name) {
+		async grep(wanted) {
+			const found = new Map<string, Set<number>>();
+			if (!wanted.length) return found;
 			try {
-				const output = await git(repository, [
-					"grep",
-					"-n",
-					"-z",
-					"-F",
-					"-w",
-					"--untracked",
-					"-e",
-					name,
-					"--",
-					...types,
-				]);
-				return output.split("\n").flatMap((entry) => {
-					const separator = entry.indexOf("\0");
-					const match = separator < 0 ? undefined : /^(\d+)\0/.exec(entry.slice(separator + 1));
-					return match ? [{ file: path(entry.slice(0, separator)), line: +match[1] }] : [];
-				});
+				const words = [...new Set(wanted)].flatMap((name) => ["-e", name]);
+				// One search stands for up to 30, so it may write as much as they would.
+				const args = ["grep", "-n", "-z", "-F", "-w", "--untracked", ...words, "--", ...types];
+				const output = await git(repository, args, 256 * 1024 * 1024);
+				for (const entry of output.split("\n")) {
+					const [file, line] = entry.split("\0", 2);
+					if (!file || !line) continue;
+					const lines = found.get(path(file)) ?? new Set();
+					found.set(file, lines.add(Number(line)));
+				}
+				return found;
 			} catch (error) {
 				// git grep exits 1 when nothing matches; anything else is a failure, not an answer of none.
-				if ((error as { code?: unknown }).code === 1) return [];
+				if ((error as { code?: unknown }).code === 1) return found;
 				throw error;
 			}
 		},

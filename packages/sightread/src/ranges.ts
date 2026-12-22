@@ -172,6 +172,8 @@ export function createRangeIndex(root: string, options: { maxFiles?: number; wit
 		? resolve(absoluteRoot, relative(realpathSync(absoluteRoot), realpathSync(options.within)))
 		: absoluteRoot;
 	const cache = new Map<string, { mtimeMs: number; size: number; declarations: Declaration[] }>();
+	// By their text: a diff parses the same base versions, and mostly the same files, as the one before it.
+	const parsedTexts = new Map<string, Declaration[]>();
 	const inFlight = new Map<string, Promise<Declaration[] | undefined>>();
 	const maxFiles = Math.max(0, options.maxFiles ?? 64);
 	let parser: DeclarationParser | undefined;
@@ -229,8 +231,17 @@ export function createRangeIndex(root: string, options: { maxFiles?: number; wit
 	return {
 		async parse(fileName, text) {
 			if (closed) throw new Error("Range index is closed");
-			parser ??= createDeclarationParser();
-			return parser.parse(fileName, text);
+			const key = `${extname(fileName)}\0${text}`;
+			let parsed = parsedTexts.get(key);
+			if (!parsed) {
+				parser ??= createDeclarationParser();
+				parsed = await parser.parse(fileName, text);
+			}
+			// Last again, so the ones used longest ago go first.
+			parsedTexts.delete(key);
+			parsedTexts.set(key, parsed);
+			if (parsedTexts.size > 256) parsedTexts.delete(parsedTexts.keys().next().value!);
+			return parsed;
 		},
 		declarations,
 		async rangesFor(ref) {
@@ -250,6 +261,7 @@ export function createRangeIndex(root: string, options: { maxFiles?: number; wit
 			await parser?.close();
 			await Promise.allSettled(inFlight.values());
 			cache.clear();
+			parsedTexts.clear();
 		},
 	};
 
