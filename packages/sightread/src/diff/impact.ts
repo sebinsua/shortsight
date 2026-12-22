@@ -2,7 +2,8 @@
 import { readFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
-import { fromHandle, HOPS_PER_NODE, traceCut, type GraphNode } from "../model.ts";
+import { fromHandle, traceCut, useKind, type GraphNode } from "../model.ts";
+import type { PathMapper } from "../paths.ts";
 import type { ParsedConfig, Project } from "../project.ts";
 import { handleFor, indexedDeclarations, type Declaration, type Parser } from "../ranges.ts";
 import type { ReferenceIndex } from "../references.ts";
@@ -10,13 +11,14 @@ import { traceOf, type Hop, type Trace } from "../response.ts";
 import type { GraphClient } from "../upstream.ts";
 import type { ChangedSymbol, MatchedChanges } from "./changes.ts";
 import type { GitChanges } from "./git.ts";
+import type { Note } from "./notes.ts";
 
 /** What a diff uses of the server it runs in. */
 export interface DiffContext {
 	project: Project;
 	client: GraphClient;
 	ranges: Parser;
-	references: Pick<ReferenceIndex, "program">;
+	references: Pick<ReferenceIndex, "program" | "uses">;
 }
 
 export interface Impact {
@@ -25,7 +27,7 @@ export interface Impact {
 	callers: GraphNode[];
 	chains: Array<{ handles: string[]; hops: Array<{ from: string; to: string; kind: string }>; byName?: true }>;
 	tests: Array<GraphNode & { byName?: true }>;
-	notes: string[];
+	notes: Note[];
 }
 
 // The graph caps a trace at the symbols asked for and twice as many hops. Within that, an impact trace holds every
@@ -160,11 +162,12 @@ async function findSites(
 	project: Project,
 	changed: ChangedSymbol[],
 	inProgram: (absolute: string) => boolean,
+	wanted: (file: string) => boolean,
 ): Promise<Site[]> {
 	const sites: Site[] = [];
 	for (const [path, lines] of await git.grep(changed.map(({ node }) => lastPart(node.name)))) {
 		const file = projectFile(git, project, path, inProgram);
-		if (!file) continue;
+		if (!file || !wanted(file)) continue;
 		const source = await readFile(join(project.root, file), "utf8").catch(() => undefined);
 		if (source === undefined) continue;
 		const texts = source.split("\n");
@@ -227,7 +230,7 @@ function selectChanges(matched: MatchedChanges) {
 			.map((status) => ({ status, count: omitted.filter((item) => item.node.status === status).length }))
 			.filter(({ count }) => count)
 			.map(({ status, count }) => `${count} ${status}`);
-		notes.push(`${omitted.length} omitted (cap 30): ${counts.join(", ")}`);
+		notes.push({ kind: "omitted", text: `${omitted.length} omitted (cap 30): ${counts.join(", ")}` });
 	}
 	return { ordered, changed, notes };
 }
@@ -250,12 +253,12 @@ async function queryGraph(client: GraphClient, changed: ChangedSymbol[]) {
 	const active = changed.filter(({ node }) => node.status !== "deleted");
 	const impacts = await traceAll(client, active, "impact", IMPACT_LIMIT);
 	const traced: Traced[] = [];
-	const notes: string[] = [];
+	const notes: Note[] = [];
 	for (const [index, item] of active.entries()) {
 		const impact = impacts[index];
 		const line = impact?.start?.sourceSpan?.startLine ?? impact?.start?.line;
 		if (line !== undefined && !item.codeStarts.includes(line))
-			notes.push(`${item.node.handle}: graph disagrees with the file; skipped`);
+			notes.push({ kind: "other", text: `${item.node.handle}: graph disagrees with the file; skipped` });
 		else traced.push({ item, impact });
 	}
 	const cut = traced.filter(({ impact }) => impact && capped(impact));
@@ -331,10 +334,13 @@ function findChains(item: ChangedSymbol, incoming: Map<string, ChainHop[]>, chan
 		for (const hop of incoming.get(target) ?? []) {
 			const caller = hop.from;
 			const ref = fromHandle(caller);
-			if (!ref || testFile(ref.file) || seen.has(caller) || changedHandles.has(caller)) continue;
+			if (!ref || testFile(ref.file) || seen.has(caller)) continue;
+			// New code using new code says nothing about what the change affects.
+			if (item.node.status === "added" && changedHandles.has(caller)) continue;
 			const chain = { handles: [caller, ...tail.handles], hops: [hop, ...tail.hops] };
 			found.push(chain);
-			visit(caller, chain, new Set([...seen, caller]));
+			// One that changed too has its own callers traced.
+			if (!changedHandles.has(caller)) visit(caller, chain, new Set([...seen, caller]));
 		}
 	};
 	visit(item.node.handle, { handles: [item.node.handle], hops: [] }, new Set([item.node.handle]));
@@ -350,6 +356,7 @@ async function recordChains(
 	nodeFor: Lookup["nodeFor"],
 	callerMap: Map<string, GraphNode>,
 	chains: Impact["chains"],
+	changedHandles: Set<string>,
 ) {
 	const indexed: Chain[] = [];
 	for (const chain of found) {
@@ -357,13 +364,17 @@ async function recordChains(
 		const nodes = await Promise.all(handles.slice(0, -1).map(nodeFor));
 		if (nodes.some((node) => !node?.ranges?.length)) continue;
 		indexed.push(chain);
-		for (const node of nodes) if (node) callerMap.set(node.handle, node);
+		for (const node of nodes) if (node && !changedHandles.has(node.handle)) callerMap.set(node.handle, node);
 	}
 	const seenOuter = new Set<string>();
+	const drawn = { changed: 0, unchanged: 0 };
 	for (const chain of indexed) {
 		const { handles } = chain;
 		const outer = handles[0];
-		if (seenOuter.has(outer) || seenOuter.size >= 5) continue;
+		// Counted apart, so callers that changed too don't take the place of those that didn't.
+		const kind = changedHandles.has(outer) ? "changed" : "unchanged";
+		if (seenOuter.has(outer) || drawn[kind] >= 5) continue;
+		drawn[kind]++;
 		seenOuter.add(outer);
 		chains.push(chain);
 	}
@@ -372,7 +383,7 @@ async function recordChains(
 async function graphChains(input: {
 	traced: Traced[];
 	changed: ChangedSymbol[];
-	notes: string[];
+	notes: Note[];
 	callerMap: Map<string, GraphNode>;
 	testMap: Map<string, GraphNode & { byName?: true }>;
 	chains: Impact["chains"];
@@ -382,24 +393,30 @@ async function graphChains(input: {
 	const changedHandles = new Set(changed.map(({ node }) => node.handle));
 	for (const { item, impact, reverse } of traced) {
 		if (!impact?.start) {
-			notes.push(`${item.node.name}: not indexed: outside tsconfig or unsupported declaration`);
+			notes.push({
+				kind: "unindexed",
+				text: `${item.node.name}: not indexed: outside tsconfig or unsupported declaration`,
+			});
 			continue;
 		}
 		const edges = [...impact.hops, ...(reverse?.hops ?? [])];
 		const cut = traceCut(impact, IMPACT_LIMIT, 3);
 		if (cut === "maxNodes") {
-			const hops = impact.hops.length >= IMPACT_LIMIT * HOPS_PER_NODE;
-			notes.push(
-				`${item.node.name}: impact truncated at ${hops ? `${IMPACT_LIMIT * HOPS_PER_NODE} hops` : `${IMPACT_LIMIT} callers`}; reverse trace used`,
-			);
+			notes.push({ kind: "truncated", name: item.node.name });
 			if (reverse && traceCut(reverse, REVERSE_LIMIT, 3) === "maxNodes")
-				notes.push(`${item.node.name}: callers truncated at ${REVERSE_LIMIT} in the reverse trace too`);
+				notes.push({
+					kind: "other",
+					text: `${item.node.name}: callers truncated at ${REVERSE_LIMIT} in the reverse trace too`,
+				});
 		}
 		// The graph leaves out a dispatch to 12 or more implementations, so callers through it aren't shown.
 		if (cut === "complete")
-			notes.push(`${item.node.name}: callers through a dispatch to 12 or more implementations left out`);
+			notes.push({
+				kind: "other",
+				text: `${item.node.name}: callers through a dispatch to 12 or more implementations left out`,
+			});
 		const incoming = incomingEdges(item, edges, testMap);
-		await recordChains(findChains(item, incoming, changedHandles), nodeFor, callerMap, chains);
+		await recordChains(findChains(item, incoming, changedHandles), nodeFor, callerMap, chains, changedHandles);
 	}
 }
 
@@ -426,10 +443,10 @@ async function deletedCallers(input: {
 				.toSorted((a, b) => a.end - a.start - (b.end - b.start))[0];
 			if (!decl) continue;
 			const handle = handleFor(local.path, decl);
-			if (found.has(handle) || changedHandles.has(handle) || found.size >= 5) continue;
+			if (found.has(handle) || found.size >= 5) continue;
 			found.add(handle);
 			const node = await nodeFor(handle);
-			if (node) callerMap.set(handle, node);
+			if (node && !changedHandles.has(handle)) callerMap.set(handle, node);
 			chains.push({
 				handles: [handle, item.node.handle],
 				hops: [{ from: handle, to: item.node.handle, kind: "by_name" }],
@@ -443,18 +460,66 @@ function nodeStatusOwnFile(item: ChangedSymbol): boolean {
 	return item.node.status === "deleted" && !item.node.name.includes(".");
 }
 
+// What the compiler's references add to the graph, which follows declarations: uses in tests, and at a file's top level,
+// which is in none.
+function referenceSites(input: {
+	/** Each changed symbol's uses, for those TypeScript knows. */
+	uses: Map<ChangedSymbol, GraphNode[]>;
+	paths: PathMapper;
+	testMap: Map<string, GraphNode & { byName?: true }>;
+	callerMap: Map<string, GraphNode>;
+	chains: Impact["chains"];
+}) {
+	const { uses, paths, testMap, callerMap, chains } = input;
+	for (const [item, nodes] of uses) {
+		const { name, handle: target } = item.node;
+		const topLevel = new Map<string, GraphNode[]>();
+		for (const use of nodes) {
+			const file = paths.inputToProjectPath(use.file);
+			const line = use.line!;
+			if (testFile(file)) {
+				const key = `${file}:${line}:${name}`;
+				if (!testMap.has(key))
+					testMap.set(key, {
+						handle: `${file}#${name}:site:${line}-${line}`,
+						name,
+						file,
+						ranges: null,
+						site: { start: line, end: line },
+					});
+			} else if (!use.in) topLevel.set(file, [...(topLevel.get(file) ?? []), use]);
+		}
+		for (const [index, [file, sites]] of [...topLevel].entries()) {
+			const lines = [...new Set(sites.map(({ line }) => line!))];
+			const handle = `${file}#top level:site:${lines[0]}-${lines.at(-1)}`;
+			callerMap.set(handle, {
+				handle,
+				name: "top level",
+				file,
+				ranges: lines.map((line) => ({ start: line, end: line })),
+			});
+			// The rest are listed as other callers.
+			if (index < 5)
+				chains.push({ handles: [handle, target], hops: [{ from: handle, to: target, kind: useKind(sites[0]!) }] });
+		}
+	}
+}
+
+// Tests outside the compiler's program, or of a symbol it doesn't know, by name.
 function testSites(input: {
+	/** Whether the compiler has already answered for a symbol's uses in a file. */
+	answered: (item: ChangedSymbol, file: string) => boolean;
 	git: GitChanges;
 	changed: ChangedSymbol[];
 	testMap: Map<string, GraphNode & { byName?: true }>;
 	config: ImportPaths;
 	sites: Site[];
 }) {
-	const { git, changed, testMap, config, sites } = input;
+	const { answered, git, changed, testMap, config, sites } = input;
 	for (const item of changed) {
 		for (const hit of relevantHits(git, item, false, config, sites)) {
 			const local = { path: hit.file };
-			if (!testFile(local.path)) continue;
+			if (!testFile(local.path) || answered(item, local.path)) continue;
 			const key = `${local.path}:${hit.line}:${item.node.name}`;
 			if (testMap.has(key)) continue;
 			testMap.set(key, {
@@ -472,7 +537,8 @@ function testSites(input: {
 /** Collect capped changes, fresh graph impact, fallback callers, and test sites. */
 export async function collectImpact(
 	git: GitChanges,
-	{ project, client, ranges: parser }: Pick<DiffContext, "project" | "client" | "ranges">,
+	{ project, client, ranges: parser, references }: DiffContext,
+	paths: PathMapper,
 	options: ParsedConfig["options"],
 	matched: MatchedChanges,
 ): Promise<Impact> {
@@ -498,11 +564,25 @@ export async function collectImpact(
 		if (before) gone.push(item);
 		if (status === "deleted" ? before : searchable(item, await getDeclarations(file))) tested.push(item);
 	}
-	const sites = await findSites(git, project, [...gone, ...tested], inProgram);
+	// Asked together, so they share one check of the project's files.
+	const uses = new Map<ChangedSymbol, GraphNode[]>();
+	await Promise.all(
+		changed.map(async (item) => {
+			if (item.node.status === "deleted") return;
+			const found = await references.uses(item.node.handle, paths).catch(() => undefined);
+			if (found) uses.set(item, found);
+		}),
+	);
+	referenceSites({ uses, paths, testMap, callerMap, chains });
+	// One that moved can still be imported from where it was, which the compiler no longer resolves.
+	const answered = (item: ChangedSymbol, file: string) =>
+		item.node.status !== "moved" && uses.has(item) && inProgram(resolve(realpathSync(project.root), file));
+	const wanted = (file: string) => gone.length > 0 || (testFile(file) && tested.some((item) => !answered(item, file)));
+	const sites = await findSites(git, project, [...gone, ...tested], inProgram, wanted);
 	await deletedCallers({ git, gone, changed, getDeclarations, nodeFor, callerMap, chains, config, sites });
-	testSites({ git, changed: tested, testMap, config, sites });
+	testSites({ answered, git, changed: tested, testMap, config, sites });
 	const tests = [...testMap.values()].toSorted((a, b) => a.file.localeCompare(b.file) || a.site!.start - b.site!.start);
-	if (tests.length > 200) notes.push(`... ${tests.length - 200} more direct test sites`);
+	if (tests.length > 200) notes.push({ kind: "other", text: `... ${tests.length - 200} more direct test sites` });
 	return {
 		changed,
 		totalChanged: ordered.length,

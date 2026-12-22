@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readGitChanges } from "../src/diff/git.ts";
+import { formatNotes } from "../src/diff/notes.ts";
 import { renderDiffText } from "../src/diff/render.ts";
 import type { Project } from "../src/project.ts";
 import { connect, stopAllServers, stopServer } from "../src/server/client.ts";
@@ -638,7 +639,7 @@ test("an edited local marks its enclosing function", async () => {
 	);
 }, 30_000);
 
-test("test callback calls are found by name through a relative import", async () => {
+test("test callback calls are found through a relative import", async () => {
 	const f = fixture({
 		"client/src/api/index.ts": "export function target() { return 1; }\n",
 		"client/src/api.test.ts":
@@ -647,7 +648,7 @@ test("test callback calls are found by name through a relative import", async ()
 	});
 	f.put("client/src/api/index.ts", "export function target() { return 2; }\n");
 	expect(await f.run()).toBe(
-		`diff against ${f.sha.slice(0, 12)} in client: target edited · used by 0 · tested by 1 file\n\nclient/src/api/index.ts\n  1-1  target  edited\n  └─ no callers\n\ntests\nclient/src/api.test.ts\n  target on line 4  (by name)`,
+		`diff against ${f.sha.slice(0, 12)} in client: target edited · used by 0 · tested by 1 file\n\nclient/src/api/index.ts\n  1-1  target  edited\n  └─ no callers\n\ntests\nclient/src/api.test.ts\n  target on line 4`,
 	);
 	expect(JSON.parse(await f.run(true)).tests).toEqual([
 		{
@@ -656,7 +657,6 @@ test("test callback calls are found by name through a relative import", async ()
 			file: "client/src/api.test.ts",
 			ranges: null,
 			site: { start: 4, end: 4 },
-			byName: true,
 		},
 	]);
 }, 30_000);
@@ -768,25 +768,17 @@ test("added and deleted containers stand for their members", async () => {
 	);
 }, 30_000);
 
+const named = (kind: "other-language" | "toplevel" | "truncated" | "outside", ...names: string[]) =>
+	names.map((name) => ({ kind, name }));
+
 test("repeated notes coalesce and appear in a fixed order", () => {
-	const notes = [
-		"a.md: not TypeScript",
-		"b.md: not TypeScript",
-		"c.md: not TypeScript",
-		"d.md: not TypeScript",
-		"z.ts: imports or top-level code changed",
-		"y.ts: imports or top-level code changed",
-		"x.ts: imports or top-level code changed",
-		"w.ts: imports or top-level code changed",
-		"A: impact truncated at 200 callers; reverse trace used",
-		"B: impact truncated at 200 callers; reverse trace used",
-		"C: impact truncated at 200 callers; reverse trace used",
-		"D: impact truncated at 200 callers; reverse trace used",
-		"E: impact truncated at 200 callers; reverse trace used",
-		"F: impact truncated at 200 callers; reverse trace used",
-		"3 omitted (cap 30): 3 added",
-		"client/src/out.ts: outside project",
-	];
+	const notes = formatNotes([
+		...named("other-language", "a.md", "b.md", "c.md", "d.md"),
+		...named("toplevel", "z.ts", "y.ts", "x.ts", "w.ts"),
+		...named("truncated", "A", "B", "C", "D", "E", "F"),
+		{ kind: "omitted", text: "3 omitted (cap 30): 3 added" },
+		...named("outside", "client/src/out.ts"),
+	]);
 	expect(
 		renderDiffText(
 			{ base: "123456789012", project: "client", changed: [], callers: [], chains: [], tests: [], notes },
@@ -794,7 +786,7 @@ test("repeated notes coalesce and appear in a fixed order", () => {
 			false,
 		),
 	).toBe(
-		"diff against 123456789012 in client: 0 changed · used by 0 · tested by 0 files\n\nnotes\n  3 omitted (cap 30): 3 added\n  impact truncated for 6 symbols (A, B, C, D, E, …); reverse trace used\n  imports or top-level code changed in 4 files: w.ts, x.ts, y.ts, … (1 more)\n  4 non-TypeScript files changed: a.md, b.md, c.md, … (1 more)\n  1 file changed outside the project: client/src/out.ts",
+		"diff against 123456789012 in client: 0 changed · used by 0 · tested by 0 files\n\nnotes\n  3 omitted (cap 30): 3 added\n  impact truncated for 6 symbols (A, B, C, D, E, … (1 more)); reverse trace used\n  imports or top-level code changed in 4 files: w.ts, x.ts, y.ts, … (1 more)\n  4 non-TypeScript files changed: a.md, b.md, c.md, … (1 more)\n  1 file changed outside the project: client/src/out.ts",
 	);
 });
 
@@ -1018,3 +1010,72 @@ test("a base that doesn't exist is named in the error", async () => {
 	const failed = runDiff(f.project, "no-such-branch", { json: false, color: false });
 	await expect(failed).rejects.toThrow("no-such-branch isn't a branch or commit in this repository");
 });
+
+test("a caller that changed too is shown, and its own callers under it alone", async () => {
+	const f = fixture({
+		"client/src/save.ts": "export function save() { return 1; }\n",
+		"client/src/handler.ts": 'import { save } from "./save";\nexport function handler() {\n\treturn save() + 1;\n}\n',
+		"client/src/route.ts": 'import { handler } from "./handler";\nexport function route() {\n\treturn handler();\n}\n',
+	});
+	f.put("client/src/save.ts", "export function save() { return 2; }\n");
+	f.put(
+		"client/src/handler.ts",
+		'import { save } from "./save";\nexport function handler() {\n\treturn save() + 2;\n}\n',
+	);
+	const text = await f.run();
+	expect(text).toContain("save  edited\n  └─ called by client/src/handler.ts:2-4  handler  (changed too)");
+	expect(text).toContain("handler  edited\n  └─ called by client/src/route.ts:2-4  route");
+	expect(text).toContain("used by 1 ");
+}, 30_000);
+
+test("a diff finds calls at a file's top level and tests that import through a barrel or another name", async () => {
+	const f = fixture({
+		"client/src/price.ts": "export function price() { return 1; }\n",
+		"client/src/index.ts": 'export { price } from "./price";\n',
+		"client/src/main.ts": 'import { price } from "./price";\nprice();\n',
+		"client/src/barrel.test.ts": 'import { price } from "./index";\n[1].map(() => {\n\tprice();\n});\n',
+		"client/src/renamed.test.ts": 'import { price as cost } from "./price";\ncost();\n',
+	});
+	f.put("client/src/price.ts", "export function price() { return 2; }\n");
+	const text = await f.run();
+	expect(text).toContain("used by 1 · tested by 2 files");
+	expect(text).toContain("└─ called by client/src/main.ts:2-2  top level");
+	expect(text).toContain("client/src/barrel.test.ts\n  price on line 3");
+	expect(text).toContain("client/src/renamed.test.ts\n  price on line 2");
+}, 30_000);
+
+test("a test the project's config leaves out is still found by name", async () => {
+	const f = fixture({
+		"client/tsconfig.json": '{"include":["src"]}\n',
+		"client/src/price.ts": "export function price() { return 1; }\n",
+		"client/test/price.test.ts": 'import { price } from "../src/price";\nprice();\n',
+	});
+	f.put("client/src/price.ts", "export function price() { return 2; }\n");
+	expect(await f.run()).toContain("client/test/price.test.ts\n  price on line 2  (by name)");
+}, 30_000);
+
+test("a moved symbol's tests are found where they still import its old path", async () => {
+	const f = fixture({
+		"client/src/api.ts": "export function target() {\n\treturn 1;\n}\n",
+		"client/src/api.test.ts": 'import { target } from "./api";\ntarget();\n',
+	});
+	git(f.repo, "mv", "client/src/api.ts", "client/src/fresh.ts");
+	expect(await f.run()).toContain("client/src/api.test.ts\n  target on line 2  (by name)");
+}, 30_000);
+
+const caller = (name: string, plus: number) =>
+	`import { shared } from "./shared";\nexport function ${name}() {\n\treturn shared() + ${plus};\n}\n`;
+
+test("callers that changed too don't take the place of one that didn't", async () => {
+	const names = ["a", "b", "c", "d", "e", "f"];
+	const f = fixture({
+		"client/src/shared.ts": "export function shared() { return 1; }\n",
+		"client/src/z.ts": caller("untouched", 1),
+		...Object.fromEntries(names.map((name) => [`client/src/${name}.ts`, caller(name, 1)])),
+	});
+	f.put("client/src/shared.ts", "export function shared() { return 2; }\n");
+	for (const name of names) f.put(`client/src/${name}.ts`, caller(name, 2));
+	const text = await f.run();
+	expect(text).toContain("called by client/src/z.ts:2-4  untouched");
+	expect(text).toContain("(changed too)");
+}, 30_000);

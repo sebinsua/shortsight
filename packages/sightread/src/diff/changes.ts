@@ -8,6 +8,7 @@ import { graphKind } from "../naming.ts";
 import { handleFor, indexedDeclarations, type Declaration, type Parser } from "../ranges.ts";
 import type { GitChanges, GitFile } from "./git.ts";
 import { isTypeScript } from "./git.ts";
+import type { Note } from "./notes.ts";
 
 export interface ChangedSymbol {
 	node: GraphNode & {
@@ -21,7 +22,7 @@ export interface ChangedSymbol {
 
 export interface MatchedChanges {
 	changed: ChangedSymbol[];
-	notes: string[];
+	notes: Note[];
 	files: Map<string, GitFile>;
 	current: Map<string, Declaration[]>;
 	/** Whether the project's program loads a file, given its absolute path, a sibling package's included. */
@@ -55,11 +56,9 @@ export async function matchChanges(
 	const changed: ChangedSymbol[] = [];
 	// A class's, an interface's, a type's or an object literal's properties and methods, as opposed to its locals.
 	const memberSymbols = new Set<ChangedSymbol>();
-	const notes: string[] = [];
+	const notes: Note[] = [];
 	const files = new Map<string, GitFile>();
 	const current = new Map<string, Declaration[]>();
-	let nonTs = 0;
-	let outside = 0;
 	// Read together, since each takes a Git command of its own; the loop below finds them ready, or how reading failed.
 	const based = git.files.filter(
 		(file) =>
@@ -76,16 +75,16 @@ export async function matchChanges(
 		const absolute = resolve(git.repository, file.path);
 		const loaded = local.outside && inProgram(absolute);
 		if (local.outside && !loaded) {
-			if (outside++ < 10) notes.push(`${file.path}: outside project`);
+			notes.push({ kind: "outside", name: file.path });
 			continue;
 		}
 		if (!isTypeScript(file.path)) {
-			if (nonTs++ < 10) notes.push(`${file.path}: not TypeScript`);
+			notes.push({ kind: "other-language", name: file.path });
 			continue;
 		}
 		const localPath = loaded ? relative(realpathSync(projectRoot), absolute).split(sep).join("/") : local.path!;
 		files.set(localPath, file);
-		if (file.oldPath) notes.push(`${file.oldPath} → ${file.path}: file rename`);
+		if (file.oldPath) notes.push({ kind: "rename", text: `${file.oldPath} → ${file.path}: file rename` });
 		const source = file.status === "deleted" ? undefined : await readFile(join(projectRoot, localPath), "utf8");
 		const old =
 			file.status === "untracked" || file.status === "added"
@@ -123,7 +122,7 @@ export async function matchChanges(
 					attribute(before, oldLines, line, (item) => present.has(key(item)));
 			}
 		}
-		if (outsideDeclaration) notes.push(`${file.path}: imports or top-level code changed`);
+		if (outsideDeclaration) notes.push({ kind: "toplevel", name: file.path });
 		const present = new Set(now.map(key));
 		const deletedKeys = new Set(before.filter((item) => !present.has(key(item))).map(key));
 		for (const itemKey of new Set([...selected, ...deletedKeys])) {
@@ -148,8 +147,6 @@ export async function matchChanges(
 			if (first.kind === "property" || first.kind === "method") memberSymbols.add(symbol);
 		}
 	}
-	if (nonTs > 10) notes.push(`... ${nonTs - 10} more non-TS files`);
-	if (outside > 10) notes.push(`... ${outside - 10} more outside-project files`);
 	// An added or deleted declaration stands for its members, which changed with it.
 	const containers = changed.filter(({ node }) => node.status !== "edited");
 	return {

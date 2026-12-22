@@ -23,56 +23,6 @@ export interface DiffResult {
 }
 
 const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
-const listed = (items: string[], limit: number) =>
-	`${items.slice(0, limit).join(", ")}${items.length > limit ? `, … (${items.length - limit} more)` : ""}`;
-
-/** Coalesce repeated diagnostics and keep note kinds in reading order. */
-export function formatDiffNotes(notes: string[]): string[] {
-	const groups: string[][] = Array.from({ length: 8 }, () => []);
-	const truncated: string[] = [];
-	const nonTs: string[] = [];
-	const imports: string[] = [];
-	const outside: string[] = [];
-	let extraNonTs = 0;
-	let extraOutside = 0;
-	for (const note of notes) {
-		const truncation = note.match(/^(.+): impact truncated at \d+ (?:callers|hops); reverse trace used$/);
-		if (note.startsWith("no default branch found")) groups[0].unshift(note);
-		else if (truncation) truncated.push(truncation[1]);
-		else if (note.endsWith(": not TypeScript")) nonTs.push(note.slice(0, -": not TypeScript".length));
-		else if (/^\.\.\. \d+ more non-TS files$/.test(note)) extraNonTs += Number(note.match(/\d+/)?.[0]);
-		else if (note.endsWith(": imports or top-level code changed"))
-			imports.push(note.slice(0, -": imports or top-level code changed".length));
-		else if (note.includes("(cap 30)")) groups[0].push(note);
-		else if (note.includes(": not indexed:")) groups[2].push(note);
-		else if (note.endsWith(": file rename")) groups[4].push(note);
-		else if (note.endsWith(": outside project")) outside.push(note.slice(0, -": outside project".length));
-		else if (/^\.\.\. \d+ more outside-project files$/.test(note)) extraOutside += Number(note.match(/\d+/)?.[0]);
-		else groups[5].push(note);
-	}
-	if (truncated.length)
-		groups[1].push(
-			`impact truncated for ${plural(truncated.length, "symbol")} (${listed(truncated, 5).replace(/, … \(\d+ more\)$/, ", …")}); reverse trace used`,
-		);
-	if (imports.length > 3)
-		groups[5].push(`imports or top-level code changed in ${imports.length} files: ${listed(imports.toSorted(), 3)}`);
-	else groups[5].push(...imports.toSorted().map((path) => `${path}: imports or top-level code changed`));
-	if (nonTs.length || extraNonTs) {
-		const count = nonTs.length + extraNonTs;
-		const names = nonTs.slice(0, 3).join(", ");
-		groups[6].push(
-			`${count} non-TypeScript ${count === 1 ? "file" : "files"} changed: ${names}${count > 3 ? `, … (${count - 3} more)` : ""}`,
-		);
-	}
-	if (outside.length || extraOutside) {
-		const count = outside.length + extraOutside;
-		const names = outside.slice(0, 3).join(", ");
-		groups[7].push(
-			`${count} ${count === 1 ? "file" : "files"} changed outside the project: ${names}${count > 3 ? `, … (${count - 3} more)` : ""}`,
-		);
-	}
-	return groups.flat();
-}
 
 const relation: Record<string, string> = {
 	calls: "called by",
@@ -117,6 +67,7 @@ function impactTrees(
 			callersOf.set(target, callers);
 		}
 	const shown = new Set<string>();
+	const changedHere = new Set(value.changed.map((node) => node.handle));
 	const describe = (handle: string) => {
 		const node = nodes.get(handle);
 		const ref = fromHandle(handle);
@@ -130,12 +81,14 @@ function impactTrees(
 		const visible = callers.slice(0, maxChildren);
 		visible.forEach(([caller, kind], index) => {
 			const last = index === visible.length - 1 && callers.length <= maxChildren;
-			const repeat = shown.has(caller);
+			// One that changed too has a tree of its own.
+			const own = changedHere.has(caller);
+			const repeat = !own && shown.has(caller);
 			shown.add(caller);
 			rows.push(
-				`${prefix}${dim(last ? "└─ " : "├─ ", color)}${dim(relation[kind] ?? `${kind} by`, color)} ${describe(caller)}${repeat ? dim("  (shown above)", color) : ""}`,
+				`${prefix}${dim(last ? "└─ " : "├─ ", color)}${dim(relation[kind] ?? `${kind} by`, color)} ${describe(caller)}${own ? dim("  (changed too)", color) : repeat ? dim("  (shown above)", color) : ""}`,
 			);
-			if (!repeat) branch(caller, `${prefix}${last ? "   " : dim("│  ", color)}`);
+			if (!repeat && !own) branch(caller, `${prefix}${last ? "   " : dim("│  ", color)}`);
 		});
 		if (callers.length > maxChildren)
 			rows.push(
@@ -225,9 +178,7 @@ export function renderDiffText(value: DiffResult, files: Map<string, GitFile>, c
 	section("tests", testRows(value, color));
 	section(
 		"notes",
-		formatDiffNotes(value.notes)
-			.slice(0, 40)
-			.map((note) => `  ${note}`),
+		value.notes.slice(0, 40).map((note) => `  ${note}`),
 	);
 	if (lines.length === 1) lines.push("", "(no changes)");
 	return lines.join("\n");

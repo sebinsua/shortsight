@@ -5,7 +5,8 @@ import { createPaths } from "../paths.ts";
 import { matchChanges } from "./changes.ts";
 import { readGitChanges } from "./git.ts";
 import { collectImpact, type DiffContext } from "./impact.ts";
-import { formatDiffNotes, renderDiffText, type DiffResult } from "./render.ts";
+import { formatNotes } from "./notes.ts";
+import { renderDiffText, type DiffResult } from "./render.ts";
 
 const realOrSelf = (file: string) => {
 	try {
@@ -46,10 +47,11 @@ export async function runDiff(
 	const outside = matched.changed.filter((change) => !inProject(change));
 	matched.changed = matched.changed.filter(inProject);
 	if (outside.length)
-		matched.notes.push(
-			`${outside.length} changed declarations outside the graphed project (${project.tsconfig.slice(project.root.length + 1).replaceAll("\\", "/")})`,
-		);
-	const impact = matched.changed.length ? await collectImpact(git, context, config, matched) : undefined;
+		matched.notes.push({
+			kind: "other",
+			text: `${outside.length} changed declarations outside the graphed project (${project.tsconfig.slice(project.root.length + 1).replaceAll("\\", "/")})`,
+		});
+	const impact = matched.changed.length ? await collectImpact(git, context, paths, config, matched) : undefined;
 	const result: DiffResult = {
 		base: git.base,
 		baseRef: git.baseRef,
@@ -80,10 +82,13 @@ export async function runDiff(
 			file: paths.toRepositoryPath(node.file),
 			handle: paths.toRepositoryHandle(node.handle),
 		})),
-		notes: [...(git.baseNote ? [git.baseNote] : []), ...(impact?.notes ?? matched.notes)],
+		notes: formatNotes([
+			...(git.baseNote ? [{ kind: "base" as const, text: git.baseNote }] : []),
+			...(impact?.notes ?? matched.notes),
+		]),
 	};
 	return options.json
-		? JSON.stringify({ ...result, notes: formatDiffNotes(result.notes) })
+		? JSON.stringify(result)
 		: renderDiffText(
 				result,
 				new Map([...matched.files].map(([file, info]) => [paths.toRepositoryPath(file), info])),
