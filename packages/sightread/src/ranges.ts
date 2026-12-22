@@ -175,7 +175,7 @@ export function createRangeIndex(root: string, options: { maxFiles?: number; wit
 	// By their text: a diff parses the same base versions, and mostly the same files, as the one before it.
 	const parsedTexts = new Map<string, Declaration[]>();
 	const inFlight = new Map<string, Promise<Declaration[] | undefined>>();
-	const maxFiles = Math.max(0, options.maxFiles ?? 64);
+	const maxFiles = Math.max(0, options.maxFiles ?? 2048);
 	let parser: DeclarationParser | undefined;
 	let closed = false;
 	const insideRoot = (file: string) => {
