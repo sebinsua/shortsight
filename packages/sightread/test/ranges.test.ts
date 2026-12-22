@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { ChildProcess } from "node:child_process";
-import { API } from "typescript/unstable/async";
+import { API } from "typescript/async";
 import { createDeclarationParser, createRangeIndex, parseDeclarations, type Declaration } from "../src/ranges.ts";
 import { startGraphClient } from "../src/upstream.ts";
 
@@ -237,7 +237,7 @@ test("shares one parse across concurrent declarations and ranges requests", asyn
 	const root = await project();
 	await mkdir(join(root, "src"));
 	await writeFile(join(root, "src/ItemList.tsx"), await readFile(itemListFixture, "utf8"));
-	const update = spyOn(API.prototype, "updateSnapshot");
+	const create = spyOn(API.prototype, "createSourceFile");
 	const index = createRangeIndex(root);
 	try {
 		const [first, second, ranges] = await Promise.all([
@@ -245,12 +245,12 @@ test("shares one parse across concurrent declarations and ranges requests", asyn
 			index.declarations("src/ItemList.tsx"),
 			index.rangesFor({ file: "src/ItemList.tsx", name: "ItemList", kind: "function" }),
 		]);
-		expect(update).toHaveBeenCalledTimes(1);
+		expect(create).toHaveBeenCalledTimes(1);
 		expect(first).toBe(second);
 		expect(ranges).toEqual([{ start: 5, end: 25 }]);
 	} finally {
 		await index.close();
-		update.mockRestore();
+		create.mockRestore();
 	}
 });
 
@@ -333,11 +333,11 @@ test("logs a dead parser and recovers on the next file", async () => {
 	const index = createRangeIndex(root);
 	let parserProcess: ChildProcess | undefined;
 	const logged = spyOn(console, "error").mockImplementation(() => undefined);
-	const originalUpdate = API.prototype.updateSnapshot;
-	const update = spyOn(API.prototype, "updateSnapshot").mockImplementation(async function (this: API, ...args) {
-		const snapshot = await originalUpdate.apply(this, args);
+	const originalCreate = API.prototype.createSourceFile;
+	const create = spyOn(API.prototype, "createSourceFile").mockImplementation(async function (this: API, ...args) {
+		const parsed = await originalCreate.apply(this, args);
 		parserProcess = (this as unknown as { client: { process?: ChildProcess } }).client.process;
-		return snapshot;
+		return parsed;
 	});
 	try {
 		expect((await index.declarations("first.ts"))?.[0]?.name).toBe("First");
@@ -350,7 +350,7 @@ test("logs a dead parser and recovers on the next file", async () => {
 		expect(String(logged.mock.calls[0]?.[0])).toContain("TypeScript parser process exited");
 		expect((await index.declarations("second.ts"))?.[0]?.name).toBe("Second");
 	} finally {
-		update.mockRestore();
+		create.mockRestore();
 		await index.close();
 		logged.mockRestore();
 	}
@@ -377,7 +377,7 @@ test("a parse in flight when its process dies fails instead of waiting forever, 
 		expect((await parser.parse("first.ts", "export const First = 1;"))[0]?.name).toBe("First");
 		// The parser's own process: the newest TypeScript API process this one has started.
 		const pid = Number(
-			Bun.spawnSync(["pgrep", "-n", "-P", String(process.pid), "-f", "__sightread_ranges_"])
+			Bun.spawnSync(["pgrep", "-n", "-P", String(process.pid), "-f", "--", "--api"])
 				.stdout.toString()
 				.trim(),
 		);
@@ -400,7 +400,7 @@ test("closing a parser whose process has stopped answering returns, and fails it
 	const parser = createDeclarationParser();
 	expect((await parser.parse("first.ts", "export const First = 1;"))[0]?.name).toBe("First");
 	const pid = Number(
-		Bun.spawnSync(["pgrep", "-n", "-P", String(process.pid), "-f", "__sightread_ranges_"])
+		Bun.spawnSync(["pgrep", "-n", "-P", String(process.pid), "-f", "--", "--api"])
 			.stdout.toString()
 			.trim(),
 	);
@@ -437,7 +437,7 @@ test("closing a range index whose parser has stopped answering returns, without 
 	const index = createRangeIndex(root);
 	expect((await index.declarations("first.ts"))?.[0]?.name).toBe("First");
 	const pid = Number(
-		Bun.spawnSync(["pgrep", "-n", "-P", String(process.pid), "-f", "__sightread_ranges_"])
+		Bun.spawnSync(["pgrep", "-n", "-P", String(process.pid), "-f", "--", "--api"])
 			.stdout.toString()
 			.trim(),
 	);

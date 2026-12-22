@@ -59,6 +59,8 @@ test("the TypeScript API hint needs a TypeScript import, a TypeError and TypeScr
 	expect(typeScriptApiHint(program, error, "7.0.2")).toEqual([
 		expect.stringContaining("7.0.2 here, which no longer has the classic compiler API"),
 	]);
+	expect(typeScriptApiHint(program, error, "7.0.2")[0]).toContain("its replacement is typescript/unstable/sync.");
+	expect(typeScriptApiHint(program, error, "7.1.2")[0]).toContain("its replacement is typescript/sync.");
 	expect(typeScriptApiHint(program, error, "5.9.3")).toEqual([]);
 	expect(typeScriptApiHint(program, "Error: missing file", "7.0.2")).toEqual([]);
 	expect(typeScriptApiHint('const ts = require("typescript");', error, "7.0.2")).toHaveLength(1);

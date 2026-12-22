@@ -1,12 +1,13 @@
 /**
  * What moving a top-level declaration affects, as TypeScript 7's checker sees it: the names the declaration
  * depends on, whether the rest of its file still uses it, and which files refer to it. move-imports.ts turns
- * this into edits. The checker comes from TypeScript's unstable API, so the typescript version is pinned.
+ * this into edits. The checker comes from TypeScript's API, which can change between minor versions, so the
+ * typescript version is pinned.
  */
 import { realpathSync } from "node:fs";
 import type { SgNode } from "@ast-grep/napi";
 import { kindsIn, scriptLanguage } from "./placement.ts";
-import { API, SymbolFlags, type Project, type Symbol } from "typescript/unstable/async";
+import { API, SymbolFlags, type Project, type Symbol } from "typescript/async";
 import {
 	getTouchingPropertyName,
 	SyntaxKind,
@@ -15,7 +16,7 @@ import {
 	type PostfixUnaryExpression,
 	type PrefixUnaryExpression,
 	type SourceFile,
-} from "typescript/unstable/ast";
+} from "typescript/ast";
 
 export interface MoveAnalysis {
 	/** Names the declaration refers to that are bound outside it: imports, the file's other declarations and globals. */
@@ -61,7 +62,7 @@ const real = (file: string) => {
 export async function analyzeMove({ root, file, node, names, files }: MoveAnalysisInput): Promise<MoveAnalysis> {
 	const api = new API({ cwd: root });
 	try {
-		const snapshot = await api.updateSnapshot({ openFiles: [...new Set([file, ...files])] });
+		const snapshot = await api.createSnapshot({ openFiles: [...new Set([file, ...files])] });
 		const home = await snapshot.getDefaultProjectForFile(file);
 		const sourceFile = await home?.program.getSourceFile(file);
 		if (!home || !sourceFile) throw new Error(`refactor.move: TypeScript has no project containing ${file}`);
@@ -184,7 +185,7 @@ async function references(
 			});
 			if (!declared) continue;
 			const position = declared.range().start.index;
-			const entries = await project.checker.getReferencedSymbolsForNode(
+			const entries = await project.languageService.getReferencedSymbolsForNode(
 				getTouchingPropertyName(own, position),
 				position,
 			);

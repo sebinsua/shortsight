@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve as resolvePath, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { API, type Project, type Snapshot } from "typescript/unstable/async";
+import { API, type Project, type Snapshot } from "typescript/async";
 import {
 	createMessageConnection,
 	StreamMessageReader,
@@ -150,7 +150,7 @@ export async function checkerProject(connection: MessageConnection, file: string
 		const projects = [...server.files.keys()].filter((candidate) => CONFIG.test(candidate));
 		server.checker = {
 			api,
-			snapshot: await api.updateSnapshot({ openProjects: projects }),
+			snapshot: await api.createSnapshot({ openProjects: projects }),
 			pending: { changed: new Set(), created: new Set(), deleted: new Set() },
 		};
 		// Unreferenced once and for all, so it doesn't keep the program running: while a refactor waits on it, the
@@ -166,11 +166,13 @@ export async function checkerProject(connection: MessageConnection, file: string
 	if (changed.size || created.size || deleted.size) {
 		checker.pending = { changed: new Set(), created: new Set(), deleted: new Set() };
 		const previous = checker.snapshot;
-		checker.snapshot = await checker.api.updateSnapshot({
-			fileChanges: { changed: [...changed], created: [...created], deleted: [...deleted] },
+		checker.snapshot = await previous.update({
+			fileNotifications: { changed: [...changed], created: [...created], deleted: [...deleted] },
+			// Without this a changed project keeps serving its old program.
+			ensurePrograms: true,
 		});
-		// The API keeps every snapshot until it's disposed.
-		await previous.dispose().catch(() => {});
+		// The API keeps every snapshot until it's disposed. An update that changes nothing can return the same one.
+		if (previous !== checker.snapshot) await previous.dispose().catch(() => {});
 	}
 	for (const project of checker.snapshot.getProjects())
 		if (await project.program.getSourceFile(file).catch(() => undefined)) return project;

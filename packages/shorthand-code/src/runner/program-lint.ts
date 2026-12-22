@@ -119,8 +119,9 @@ export function typeScriptApiHint(program: string, output: string, version: stri
 	if (!/\bTypeError\b/.test(output)) return [];
 	if (!/(?:\bfrom\s*|\brequire\(\s*|\bimport\(\s*)["']typescript["']/.test(program)) return [];
 	if (!version || Number.parseInt(version, 10) < 7) return [];
+	const replacement = version.startsWith("7.0.") ? "typescript/unstable/sync" : "typescript/sync";
 	return [
-		`typescript resolves to ${version} here, which no longer has the classic compiler API (ts.createSourceFile, ts.SyntaxKind and so on); its unstable replacement is typescript/unstable/sync. Use sg to read and edit syntax, or refactor.rename and refactor.renameFile for refactors.`,
+		`typescript resolves to ${version} here, which no longer has the classic compiler API (ts.createSourceFile, ts.SyntaxKind and so on); its replacement is ${replacement}. Use sg to read and edit syntax, or refactor.rename and refactor.renameFile for refactors.`,
 	];
 }
 

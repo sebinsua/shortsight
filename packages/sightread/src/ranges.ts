@@ -3,9 +3,8 @@ import { realpathSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import type { ChildProcess } from "node:child_process";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
-import { API } from "typescript/unstable/async";
-import type { Node, SourceFile } from "typescript/unstable/ast";
-import type { FileSystem } from "typescript/unstable/fs";
+import { API } from "typescript/async";
+import type { Node, SourceFile } from "typescript/ast";
 import { APIExitError, closeAPI, processOf, untilExit } from "./api.ts";
 import { toHandle } from "./model.ts";
 import { graphKind, indexDeclarations, type DeclarationKind, type Unindexed } from "./naming.ts";
@@ -61,39 +60,20 @@ export interface DeclarationParser {
 	close(): Promise<void>;
 }
 
-let nextVirtualRoot = 0;
-
 /** One TypeScript API process reused across parses. Close it when done. */
 export function createDeclarationParser(): DeclarationParser {
-	const root = `/__sightread_ranges_${process.pid}_${++nextVirtualRoot}`;
-	const config = `${root}/tsconfig.json`;
-	const files = new Map<string, string>([[config, '{"compilerOptions":{"allowJs":true},"include":["*"]}']]);
-	const fs: FileSystem = {
-		readFile: (file) => files.get(file) ?? (file.startsWith(`${root}/`) ? null : undefined),
-		fileExists: (file) => files.has(file),
-		directoryExists: (directory) => directory === root || directory === "/",
-		getAccessibleEntries: (directory) =>
-			directory === root
-				? { files: [...files.keys()].map((file) => file.slice(root.length + 1)), directories: [] }
-				: undefined,
-		realpath: (file) => file,
-	};
-	let api = new API({ cwd: root, fs });
-	let configured = false;
+	let api = new API({ cwd: "/" });
 	let exited = false;
 	let watched: ChildProcess | undefined;
 	let sequence: Promise<unknown> = Promise.resolve();
 	let closed = false;
-	let parsed = 0;
-	let previous: string | undefined;
 
 	const parse = (fileName: string, text: string): Promise<Declaration[]> => {
 		const task = sequence.then(async () => {
 			if (closed) throw new Error("Range index is closed");
 			if (exited) {
 				await closeAPI(api);
-				api = new API({ cwd: root, fs });
-				configured = false;
+				api = new API({ cwd: "/" });
 				watched = undefined;
 				exited = false;
 				throw new Error("TypeScript parser process exited");
@@ -112,19 +92,7 @@ export function createDeclarationParser(): DeclarationParser {
 	};
 
 	const parseWith = async (current: API, fileName: string, text: string): Promise<Declaration[]> => {
-		// Each parse gets a new virtual file. TypeScript can keep serving an open file's first contents
-		// after a change, so reusing one file per extension returned earlier files' declarations.
-		const file = `${root}/source${++parsed}${extname(fileName) || ".ts"}`;
-		const replaced = previous;
-		if (replaced) files.delete(replaced);
-		files.set(file, text);
-		const snapshot = await current.updateSnapshot({
-			...(configured ? {} : { openProjects: [config] }),
-			openFiles: [file],
-			...(replaced ? { closeFiles: [replaced] } : {}),
-			fileChanges: { created: [file], ...(replaced ? { deleted: [replaced] } : {}) },
-		});
-		previous = file;
+		const parsed = await current.createSourceFile(`source${extname(fileName) || ".ts"}`, text);
 		const child = processOf(current);
 		if (child && child !== watched) {
 			watched = child;
@@ -132,14 +100,10 @@ export function createDeclarationParser(): DeclarationParser {
 				exited = true;
 			});
 		}
-		current.clearSourceFileCache();
-		configured = true;
 		try {
-			const project = await snapshot.getDefaultProjectForFile(file);
-			const sourceFile = await project?.program.getSourceFile(file);
-			return sourceFile ? collectDeclarations(sourceFile) : [];
+			return collectDeclarations(parsed.sourceFile);
 		} finally {
-			await snapshot.dispose();
+			await parsed.dispose();
 		}
 	};
 

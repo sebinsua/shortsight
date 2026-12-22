@@ -1,7 +1,7 @@
 // Find the nearest TypeScript project and suggest nearby projects when none contains the start directory.
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { API, type Snapshot } from "typescript/unstable/async";
+import { API, type Snapshot } from "typescript/async";
 import { closeAPI, untilExit } from "./api.ts";
 import { parseJSONC } from "./runtime.ts";
 
@@ -47,7 +47,7 @@ export async function programFiles(project: Project): Promise<Set<string>> {
 		return await untilExit(
 			api,
 			(async () => {
-				const snapshot = await api.updateSnapshot({ openProjects: [project.tsconfig] });
+				const snapshot = await api.createSnapshot({ openProjects: [project.tsconfig] });
 				try {
 					return await sourceFileNames(snapshot);
 				} finally {

@@ -110,14 +110,14 @@ test("references are exact identifiers across aliased imports and TSX", async ()
 		`const refs = ${select}; console.log(JSON.stringify(refs.map(m => [m.file, m.line, m.text, m.node.parent()?.kind()])));`,
 	);
 	if (outcome.exitCode !== 0) throw new Error(outcome.output);
-	expect(outcome.output).toContain(
-		JSON.stringify([
-			["client/src/Table.tsx", 5, "get", "member_expression"],
-			["client/src/use.ts", 3, "get", "member_expression"],
-			["client/src/use.ts", 4, "get", "member_expression"],
-			["client/src/use.ts", 12, "get", "member_expression"],
-		]),
-	);
+	for (const reference of [
+		["client/src/Table.tsx", 5, "get", "member_expression"],
+		["client/src/use.ts", 3, "get", "member_expression"],
+		["client/src/use.ts", 4, "get", "member_expression"],
+		["client/src/use.ts", 12, "get", "member_expression"],
+	])
+		expect(outcome.output).toContain(JSON.stringify(reference));
+	expect(outcome.output.match(/"member_expression"/g)).toHaveLength(4);
 	const included = await run(
 		cwd,
 		`console.log(JSON.stringify((await refactor.references({ file: "client/src/row.ts", symbol: "Row.get", includeDeclaration: true })).map(m => [m.file, m.line])));`,

@@ -1,6 +1,6 @@
 // Keep a TypeScript API request from waiting forever on a process that has gone.
 import type { ChildProcess } from "node:child_process";
-import type { API } from "typescript/unstable/async";
+import type { API } from "typescript/async";
 
 export class APIExitError extends Error {}
 

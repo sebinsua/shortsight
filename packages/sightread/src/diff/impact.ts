@@ -2,7 +2,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
-import { API } from "typescript/unstable/async";
+import { API } from "typescript/async";
 import { closeAPI, untilExit } from "../api.ts";
 import { fromHandle, HOPS_PER_NODE, object, traceCut, type GraphNode } from "../model.ts";
 import type { Project } from "../project.ts";
@@ -67,7 +67,9 @@ interface ImportPaths {
 async function importPaths(project: Project): Promise<ImportPaths> {
 	const api = new API({ cwd: project.root });
 	try {
-		const { options } = await untilExit(api, api.parseConfigFile(project.tsconfig));
+		const parsed = await untilExit(api, api.parseConfigFile(project.tsconfig));
+		// TypeScript still reports these two, but leaves them out of its types.
+		const options: typeof parsed.options & { baseUrl?: unknown; pathsBasePath?: unknown } = parsed.options;
 		const paths = options.paths;
 		return {
 			root: project.root,

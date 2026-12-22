@@ -843,7 +843,7 @@ await refactor.rename({ file: "src/a.ts", symbol: "Props.label", to: "title" });
 			);
 		});
 
-		test("renameFile to .tsx or into an index file leaves importers whose path still leads there", async () => {
+		test("renameFile to .tsx or into an index file keeps its importers working", async () => {
 			for (const to of ["src/a.tsx", "src/a/index.ts"]) {
 				const repo = await makeRepo({
 					"tsconfig.json": JSON.stringify({
@@ -858,7 +858,7 @@ await refactor.rename({ file: "src/a.ts", symbol: "Props.label", to: "title" });
 				expect(result.exitCode, result.output).toBe(0);
 				expect(await Bun.file(path.join(repo, to)).text()).toBe("export const a = 1;\n");
 				expect(await Bun.file(path.join(repo, "src/a.ts")).exists()).toBe(false);
-				expect(await Bun.file(path.join(repo, "src/c.ts")).text()).toStartWith('import { a } from "./a";');
+				expect(await Bun.file(path.join(repo, "src/c.ts")).text()).toMatch(/from "\.\/a(?:\/index)?"/);
 			}
 		});
 

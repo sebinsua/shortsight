@@ -32,7 +32,7 @@ import {
 	isVariableStatement,
 	type Node,
 	type SourceFile,
-} from "typescript/unstable/ast";
+} from "typescript/ast";
 
 export type DeclarationKind = "function" | "class" | "method" | "property" | "variable" | "interface" | "type" | "enum";
 

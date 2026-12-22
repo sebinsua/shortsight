@@ -2,7 +2,7 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { stat } from "node:fs/promises";
-import { API, type Snapshot, SymbolFlags } from "typescript/unstable/async";
+import { API, type Snapshot, SymbolFlags } from "typescript/async";
 import {
 	getTouchingPropertyName,
 	isCallExpression,
@@ -15,7 +15,7 @@ import {
 	SyntaxKind,
 	type Node,
 	type SourceFile,
-} from "typescript/unstable/ast";
+} from "typescript/ast";
 import { fromHandle, toHandle, type GraphNode, type GraphResult } from "./model.ts";
 import type { PathMapper } from "./paths.ts";
 import { APIExitError, closeAPI, processOf, untilExit } from "./api.ts";
@@ -165,13 +165,15 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 		const previous = snapshot;
 		if (previous && !created.length && !changed.length && !deleted.length) return previous;
 		snapshot = previous
-			? await api.updateSnapshot({
+			? await previous.update({
 					// A root is opened; a file only imported, back again, is resolved through what imports it.
 					openFiles: created.filter((file) => roots.has(file)),
 					closeFiles: deleted,
-					fileChanges: { changed, created, deleted },
+					fileNotifications: { changed, created, deleted },
+					// Without this a changed project keeps serving its old program.
+					ensurePrograms: true,
 				})
-			: await api.updateSnapshot({ openProjects: [project.tsconfig], openFiles: created });
+			: await api.createSnapshot({ openProjects: [project.tsconfig], openFiles: created });
 		// Record the files only once TypeScript has them, so a failed update is retried next time: those compared now,
 		// and any the program has just started loading.
 		const loaded = await sourceFileNames(snapshot);
@@ -180,7 +182,8 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 		stamps.clear();
 		for (const [file, stamp] of [...current, ...added])
 			if (roots.has(file) || loaded.has(file)) stamps.set(file, stamp);
-		if (previous) {
+		// An update that changes nothing can return the snapshot it was given.
+		if (previous && previous !== snapshot) {
 			api.clearSourceFileCache();
 			await previous.dispose();
 		}
@@ -256,7 +259,7 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 			);
 		const asked = named?.getStart(source) ?? start;
 		const subject = isConstructorDeclaration(declaration) ? declaration : getTouchingPropertyName(source, asked);
-		const entries = await home.checker.getReferencedSymbolsForNode(subject, asked);
+		const entries = await home.languageService.getReferencedSymbolsForNode(subject, asked);
 		const found: Found[] = [];
 		const seen = new Set<string>();
 		const lines = new Map<string, string[]>();
@@ -265,8 +268,9 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 			return lines.get(origin.fileName)!;
 		};
 		for (const entry of entries.flatMap((item) => item.references)) {
+			// A constructor's own entry is an empty placeholder, which is no occurrence and doesn't resolve.
+			if (entry.index === 0) continue;
 			const reference = await entry.resolve(home);
-			// A constructor's own entry resolves to an empty placeholder at the start of its file, which is no occurrence.
 			if (!reference || reference.end <= reference.pos) continue;
 			const origin = reference.getSourceFile();
 			const offset = reference.getStart(origin);

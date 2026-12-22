@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { parse, type SgNode } from "@ast-grep/napi";
 import { createTwoFilesPatch } from "diff";
-import { SymbolFlags } from "typescript/unstable/async";
+import { SymbolFlags } from "typescript/async";
 import { basename, dirname, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { editingFiles } from "../program/file-outcomes.ts";
@@ -599,7 +599,7 @@ function repointMovedPaths(text: string, from: string, to: string): string {
 
 /**
  * Git-visible scripts with a relative import, export, require or import() of `target` that won't still lead to it
- * once it's at `destination`: TypeScript rightly leaves `./a` alone when `a.ts` becomes `a.tsx` or `a/index.ts`.
+ * once it's at `destination`: TypeScript can rightly leave `./a` alone when `a.ts` becomes `a.tsx` or `a/index.ts`.
  */
 const relativeSpecifier = /(?:\bfrom|\bimport|\brequire\(|\bimport\()\s*["'](\.{1,2}\/[^"']*)["']/g;
 
