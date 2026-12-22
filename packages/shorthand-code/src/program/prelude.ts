@@ -272,6 +272,9 @@ const $ = new Proxy(bunShell, {
 		const [strings] = args;
 		const words = strings.raw[0].trim().split(/\s+/);
 		report({ type: "command", command: words.find((word) => !word.includes("=")) ?? "" });
+		// Bun's shell asks the system for the working directory, which on macOS can fail in a subdirectory of the
+		// AgentFS mount once a file has been read there (see start-directory.ts). Entering it again brings it back.
+		if (process.platform === "darwin") process.chdir(process.cwd());
 		return Reflect.apply(target, thisArg, args);
 	},
 });
