@@ -29,19 +29,33 @@ function flock(fd: number, operation: number): number {
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 // What's answering at a socket path: a listener, nothing (no file, or one left by a holder that has gone), or a
-// listener that doesn't accept in time, which is still a holder.
-function answers(path: string): Promise<boolean> {
+// listener that doesn't accept in time, which is still a holder. A holder closes each connection at once, which can
+// reach the asker as an error such as ECONNRESET before it hears it connected, so only the two errors that mean
+// nothing is listening count as nothing.
+function ask(path: string): Promise<"held" | "refused" | "missing"> {
 	return new Promise((resolve) => {
 		const socket = createConnection(path);
-		const timer = setTimeout(() => finish(true), 1_000);
-		function finish(held: boolean) {
+		const timer = setTimeout(() => finish("held"), 1_000);
+		function finish(answer: "held" | "refused" | "missing") {
 			clearTimeout(timer);
 			socket.destroy();
-			resolve(held);
+			resolve(answer);
 		}
-		socket.once("connect", () => finish(true));
-		socket.once("error", () => finish(false));
+		socket.once("connect", () => finish("held"));
+		socket.once("error", (error: NodeJS.ErrnoException) =>
+			finish(error.code === "ENOENT" ? "missing" : error.code === "ECONNREFUSED" ? "refused" : "held"),
+		);
 	});
+}
+
+// A holder with a full connection queue refuses too, as a socket left by one that has gone does, so ask again.
+async function answers(path: string): Promise<boolean> {
+	for (let attempt = 0; attempt < 5; attempt++) {
+		if (attempt) await pause(20);
+		const answer = await ask(path);
+		if (answer !== "refused") return answer === "held";
+	}
+	return false;
 }
 
 function listen(path: string): Promise<Server | undefined> {

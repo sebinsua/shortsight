@@ -652,7 +652,9 @@ await withStartLock(${JSON.stringify(path)}, async () => { console.log("held"); 
 	);
 	const reader = holder.stdout.getReader();
 	expect(new TextDecoder().decode((await reader.read()).value)).toContain("held");
-	expect(await lockHeld(path)).toBe(true);
+	// Held every time it's asked: the holder closes each connection at once, which can reach the asker as an error.
+	const answers = await Promise.all(Array.from({ length: 200 }, () => lockHeld(path)));
+	expect(answers.filter((held) => !held).length).toBe(0);
 	holder.kill("SIGKILL");
 	await holder.exited;
 	expect(await lockHeld(path)).toBe(false);
