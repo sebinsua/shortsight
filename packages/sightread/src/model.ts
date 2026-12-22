@@ -522,11 +522,17 @@ export async function normalizeResult(
 			: type === "details"
 				? "memberLimit"
 				: "limit";
+	const cut = truncated(root) || membersCapped || membersCut(upstreamValue);
 	const model: GraphResult = {
 		type,
 		shown,
 		...(total === undefined ? {} : { total }),
-		...(truncated(root) || membersCapped || membersCut(upstreamValue) ? { raise: `${type}.${limit}` } : {}),
+		...(!cut
+			? {}
+			: // The graph has a small ceiling of its own for these, so raising the limit shows little or nothing more.
+				type === "lookup" || type === "tour"
+				? { note: "more symbols matched; ask for something more specific" }
+				: { raise: `${type}.${limit}` }),
 		nodes: sorted,
 		edges,
 		sections,

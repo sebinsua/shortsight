@@ -112,7 +112,6 @@ test("--in accepts either path form and a missing path stays unchanged", () => {
 	}
 	const paths = createPaths(project);
 	expect(paths.toProjectPath("absent/Thing.ts")).toBe("absent/Thing.ts");
-	expect(paths.toProjectHandle("absent/Thing.ts#Thing:function")).toBe("absent/Thing.ts#Thing:function");
 	const missing = cli("--raw", JSON.stringify({ type: "details", handles: ["absent/Thing.ts#Thing:function"] }));
 	expect(missing.code).toBe(0);
 	expect(JSON.parse(missing.out).result.unknown).toEqual(["absent/Thing.ts#Thing:function"]);
@@ -127,7 +126,6 @@ test("repository-root and non-Git projects keep their original paths", () => {
 		execFileSync("git", ["init", "-q"], { cwd: rootRepo });
 		const rootPaths = createPaths(rootRepo);
 		expect(rootPaths.toRepositoryHandle("View.tsx#View:variable")).toBe("View.tsx#View:variable");
-		expect(rootPaths.toProjectHandle("View.tsx#View:variable")).toBe("View.tsx#View:variable");
 		const nested = join(noGit, "client");
 		mkdirSync(nested);
 		writeFileSync(join(nested, "tsconfig.json"), "{}");
@@ -155,7 +153,6 @@ test("handle conversion keeps hashes in nested project file names", () => {
 	writeFileSync(join(project, "src/a#b.ts"), "export function foo() {}\n");
 	const paths = createPaths(project);
 	expect(paths.toRepositoryHandle("src/a#b.ts#foo:function")).toBe("client/src/a#b.ts#foo:function");
-	expect(paths.toProjectHandle("client/src/a#b.ts#foo:function")).toBe("src/a#b.ts#foo:function");
 	expect(paths.inputToProjectHandle("client/src/a#b.ts#foo:function")).toBe("src/a#b.ts#foo:function");
 });
 

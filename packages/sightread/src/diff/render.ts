@@ -41,10 +41,10 @@ export function formatDiffNotes(notes: string[]): string[] {
 		else if (truncation) truncated.push(truncation[1]);
 		else if (note.endsWith(": not TypeScript")) nonTs.push(note.slice(0, -": not TypeScript".length));
 		else if (/^\.\.\. \d+ more non-TS files$/.test(note)) extraNonTs += Number(note.match(/\d+/)?.[0]);
-		else if (note.endsWith(": imports changed")) imports.push(note.slice(0, -": imports changed".length));
+		else if (note.endsWith(": imports or top-level code changed"))
+			imports.push(note.slice(0, -": imports or top-level code changed".length));
 		else if (note.includes("(cap 30)")) groups[0].push(note);
 		else if (note.includes(": not indexed:")) groups[2].push(note);
-		else if (note.includes("deleted/renamed away")) groups[3].push(note);
 		else if (note.endsWith(": file rename")) groups[4].push(note);
 		else if (note.endsWith(": outside project")) outside.push(note.slice(0, -": outside project".length));
 		else if (/^\.\.\. \d+ more outside-project files$/.test(note)) extraOutside += Number(note.match(/\d+/)?.[0]);
@@ -54,8 +54,9 @@ export function formatDiffNotes(notes: string[]): string[] {
 		groups[1].push(
 			`impact truncated for ${plural(truncated.length, "symbol")} (${listed(truncated, 5).replace(/, … \(\d+ more\)$/, ", …")}); reverse trace used`,
 		);
-	if (imports.length > 3) groups[5].push(`${imports.length} imports changed: ${listed(imports.toSorted(), 3)}`);
-	else groups[5].push(...imports.toSorted().map((path) => `${path}: imports changed`));
+	if (imports.length > 3)
+		groups[5].push(`imports or top-level code changed in ${imports.length} files: ${listed(imports.toSorted(), 3)}`);
+	else groups[5].push(...imports.toSorted().map((path) => `${path}: imports or top-level code changed`));
 	if (nonTs.length || extraNonTs) {
 		const count = nonTs.length + extraNonTs;
 		const names = nonTs.slice(0, 3).join(", ");

@@ -126,7 +126,12 @@ async function givenBase(
 	repository: string,
 	base: string,
 ): Promise<{ revision: string; ref: undefined; note?: string }> {
-	const tip = (await git(repository, ["rev-parse", "--verify", `${base}^{commit}`])).trim();
+	const tip = (
+		await git(repository, ["rev-parse", "--verify", `${base}^{commit}`]).catch((error: unknown) => {
+			if (typeof (error as { code?: unknown }).code !== "number") throw error;
+			throw new Error(`${base} isn't a branch or commit in this repository`, { cause: error });
+		})
+	).trim();
 	const revision = (await git(repository, ["merge-base", "HEAD", tip]).catch(() => tip)).trim();
 	const note =
 		revision === tip

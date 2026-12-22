@@ -102,7 +102,7 @@ export async function matchChanges(
 			const present = new Set(now.map(key));
 			const newLines = source?.split(/\r\n|\n|\r/) ?? [];
 			const oldLines = old?.split(/\r\n|\n|\r/) ?? [];
-			// A changed line no declaration holds, other than a blank one, is an import or other module-level code.
+			// A changed line no declaration holds, other than a blank one, is an import or other top-level code.
 			const attribute = (
 				items: Declaration[],
 				text: string[],
@@ -123,7 +123,7 @@ export async function matchChanges(
 					attribute(before, oldLines, line, (item) => present.has(key(item)));
 			}
 		}
-		if (outsideDeclaration) notes.push(`${file.path}: imports changed`);
+		if (outsideDeclaration) notes.push(`${file.path}: imports or top-level code changed`);
 		const present = new Set(now.map(key));
 		const deletedKeys = new Set(before.filter((item) => !present.has(key(item))).map(key));
 		for (const itemKey of new Set([...selected, ...deletedKeys])) {

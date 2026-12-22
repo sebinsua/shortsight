@@ -27,7 +27,6 @@ export interface QueryContext {
 	references?: ReferenceIndex;
 	root?: string;
 	tsconfig?: string;
-	projectFileCount?: number;
 	nestedProjects?: string[];
 }
 
@@ -35,7 +34,6 @@ export interface QueryOptions {
 	mode?: "text" | "json" | "raw";
 	in?: string;
 	color?: boolean;
-	json?: boolean;
 }
 
 function filterIn(result: GraphResult, directory: string): GraphResult {
@@ -186,7 +184,13 @@ async function reverseTrace(
 		...(notes.length ? { note: notes.join("; ") } : {}),
 		// The graph can't say whether a walk that reached its depth also withheld a dispatch, so the depth is what to
 		// raise first; a walk that ends short of it and is still cut has only that dispatch left.
-		...(capped ? {} : hub || walk.deeper ? { raise: "trace.maxDepth" } : withheld ? { raise: "trace.complete" } : {}),
+		...(capped
+			? {}
+			: hub || walk.deeper
+				? { raise: maxDepth < TRACE_MAX_DEPTH ? "trace.maxDepth" : "trace.complete" }
+				: withheld
+					? { raise: "trace.complete" }
+					: {}),
 	};
 }
 
@@ -367,7 +371,7 @@ export async function runQuery(
 	requests: Record<string, unknown>[],
 	options: QueryOptions,
 ): Promise<string> {
-	const mode = options.mode ?? (options.json ? "json" : "text");
+	const mode = options.mode ?? "text";
 	const paths = context.root ? createPaths(context.root) : undefined;
 	const references = context.references;
 	const reexport =
@@ -455,6 +459,6 @@ export async function runQuery(
 			? formatted[0]
 			: formatted.map((value, index) => `=== ${index + 1}: ${models[index].type} ===\n${value}`).join("\n\n");
 	return context.nestedProjects?.length
-		? `${output}\n\nnote: graphed ${context.tsconfig ?? "tsconfig.json"} (${context.projectFileCount ?? 0} ${context.projectFileCount === 1 ? "file" : "files"}); nested projects: ${context.nestedProjects.slice(0, 5).join(", ")}. Run from one of those for its code.`
+		? `${output}\n\nnote: graphed ${context.tsconfig ?? "tsconfig.json"}; nested projects: ${context.nestedProjects.slice(0, 5).join(", ")}. Run from one of those for its code.`
 		: output;
 }

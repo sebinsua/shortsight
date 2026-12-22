@@ -29,13 +29,13 @@ const callerHandle = (index: number) => `src/a.ts#caller${index}:function`;
 const symbol = (id: string) => ({ id, name: id.split("#")[1].split(":")[0], file: "src/a.ts", kind: "function" });
 
 test("batch returns input order with numbered headers", async () => {
-	expect(await runQuery({ client, ranges }, requests, { json: false })).toBe(
+	expect(await runQuery({ client, ranges }, requests, { mode: "text" })).toBe(
 		"=== 1: lookup ===\nlookup: 0 shown\n\n(none)\n\n=== 2: escape ===\nescape: 0 shown\n\n(none)",
 	);
 });
 
 test("a single request has no header", async () => {
-	expect(await runQuery({ client, ranges }, requests.slice(0, 1), { json: false })).toBe("lookup: 0 shown\n\n(none)");
+	expect(await runQuery({ client, ranges }, requests.slice(0, 1), { mode: "text" })).toBe("lookup: 0 shown\n\n(none)");
 });
 
 test("JSON prints models and raw preserves upstream values", async () => {
@@ -193,7 +193,9 @@ test("reverse trace honors maxNodes and maxDepth, and says which bound cut it", 
 		"only direct users are shown, since there are more than 32; pass maxDepth to follow their users too",
 	);
 	expect((await ask(undefined, 3)).shown).toBe(43);
-	expect((await ask(undefined, 20)).shown).toBe(48);
+	// Eight is as deep as it goes, so more depth isn't suggested.
+	const deepest = await ask(undefined, 20);
+	expect([deepest.shown, deepest.raise]).toEqual([48, "trace.complete"]);
 });
 
 test("a hub past the symbol limit says the limit stopped it", async () => {

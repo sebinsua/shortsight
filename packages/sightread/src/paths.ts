@@ -21,7 +21,6 @@ export interface PathMapper {
 	toRepositoryPath(path: string): string;
 	toRepositoryHandle(handle: string): string;
 	toProjectPath(path: string): string;
-	toProjectHandle(handle: string): string;
 	inputToProjectPath(path: string): string;
 	inputToProjectHandle(handle: string): string;
 	inputToRepositoryPath(path: string): string;
@@ -67,7 +66,6 @@ export function createPaths(projectRoot: string, knownRepository?: string): Path
 		toRepositoryPath,
 		toRepositoryHandle: (value) => convertHandle(value, toRepositoryPath),
 		toProjectPath,
-		toProjectHandle: (value) => convertHandle(value, toProjectPath),
 		inputToProjectPath,
 		inputToProjectHandle: (value) => convertHandle(value, inputToProjectPath),
 		inputToRepositoryPath: (path) => {

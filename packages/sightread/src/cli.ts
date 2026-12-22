@@ -3,16 +3,8 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DiscoveryError, findProject, type Project } from "./project.ts";
-import {
-	connect,
-	listServers,
-	locateProject,
-	onServerStart,
-	ServerRequestError,
-	stopAllServers,
-	stopServer,
-} from "./server/client.ts";
+import { findProject, type Project } from "./project.ts";
+import { connect, listServers, locateProject, onServerStart, stopAllServers, stopServer } from "./server/client.ts";
 
 const usage = `sightread [--cwd DIR] [--in DIR] [--json | --raw] '<JSON request or array>'
 sightread [--cwd DIR] [--json] diff [base]
@@ -199,9 +191,6 @@ try {
 		else console.log(output);
 	}
 } catch (error) {
-	const message = error instanceof Error ? error.message : String(error);
-	console.error(
-		`sightread: ${(error instanceof ServerRequestError && error.full) || error instanceof DiscoveryError || /(?: is ambiguous; use a handle:| not found(?:; nearest:)?) /.test(`${message} `) ? message : message.length > 240 ? `${message.slice(0, 239)}…` : message}`,
-	);
+	console.error(`sightread: ${error instanceof Error ? error.message : String(error)}`);
 	process.exitCode = 1;
 }

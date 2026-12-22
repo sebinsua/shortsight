@@ -34,16 +34,6 @@ async function startAPI(cwd: string): Promise<API> {
 	return new API({ cwd });
 }
 
-/** Count the same source files used when choosing a referenced TypeScript project. */
-export async function projectFiles(project: Project): Promise<Set<string>> {
-	const api = await startAPI(project.root);
-	try {
-		return configFiles(await untilExit(api, api.parseConfigFile(project.tsconfig)));
-	} finally {
-		await closeAPI(api);
-	}
-}
-
 /** Every file a TypeScript program for the project loads outside node_modules: its roots and what they import. */
 export async function sourceFileNames(snapshot: Snapshot): Promise<Set<string>> {
 	const files = new Set<string>();

@@ -17,7 +17,7 @@ export interface ServerConnection {
 	/** Rendered output, exactly what the CLI prints. */
 	query(
 		requests: Record<string, unknown>[],
-		options: { mode?: "text" | "json" | "raw"; in?: string; color?: boolean; json?: boolean; cwd?: string },
+		options: { mode?: "text" | "json" | "raw"; in?: string; color?: boolean; cwd?: string },
 	): Promise<string>;
 	/** The working tree compared with `base`, or with where the branch left the default one: what the CLI prints. */
 	diff(base: string | undefined, options: { json: boolean; color: boolean }): Promise<string>;
@@ -35,16 +35,9 @@ interface Ping {
 interface Response {
 	value?: unknown;
 	error?: string;
-	full?: boolean;
 }
 
-export class ServerRequestError extends Error {
-	readonly full: boolean;
-	constructor(message: string, full: boolean) {
-		super(message);
-		this.full = full;
-	}
-}
+class ServerRequestError extends Error {}
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const timeoutMessage = "server timed out; try sightread stop";
@@ -75,7 +68,7 @@ export function exchange(socketPath: string, message: object, timeout = 120_000)
 			if (end < 0) return;
 			try {
 				const response = JSON.parse(body.slice(0, end)) as Response;
-				if (typeof response.error === "string") finish(new ServerRequestError(response.error, response.full === true));
+				if (typeof response.error === "string") finish(new ServerRequestError(response.error));
 				else finish(undefined, response.value);
 			} catch (error) {
 				finish(error as Error);

@@ -515,7 +515,7 @@ test("insert, method edit, import note, and removal render once and match full J
 			"  5-5  added  added",
 			"",
 			"notes",
-			"  client/src/a.ts: imports changed",
+			"  client/src/a.ts: imports or top-level code changed",
 		].join("\n"),
 	);
 	expect(JSON.parse(await f.run(true))).toEqual({
@@ -552,7 +552,7 @@ test("insert, method edit, import note, and removal render once and match full J
 		callers: [],
 		chains: [],
 		tests: [],
-		notes: ["client/src/a.ts: imports changed"],
+		notes: ["client/src/a.ts: imports or top-level code changed"],
 	});
 }, 30_000);
 
@@ -774,10 +774,10 @@ test("repeated notes coalesce and appear in a fixed order", () => {
 		"b.md: not TypeScript",
 		"c.md: not TypeScript",
 		"d.md: not TypeScript",
-		"z.ts: imports changed",
-		"y.ts: imports changed",
-		"x.ts: imports changed",
-		"w.ts: imports changed",
+		"z.ts: imports or top-level code changed",
+		"y.ts: imports or top-level code changed",
+		"x.ts: imports or top-level code changed",
+		"w.ts: imports or top-level code changed",
 		"A: impact truncated at 200 callers; reverse trace used",
 		"B: impact truncated at 200 callers; reverse trace used",
 		"C: impact truncated at 200 callers; reverse trace used",
@@ -794,7 +794,7 @@ test("repeated notes coalesce and appear in a fixed order", () => {
 			false,
 		),
 	).toBe(
-		"diff against 123456789012 in client: 0 changed · used by 0 · tested by 0 files\n\nnotes\n  3 omitted (cap 30): 3 added\n  impact truncated for 6 symbols (A, B, C, D, E, …); reverse trace used\n  4 imports changed: w.ts, x.ts, y.ts, … (1 more)\n  4 non-TypeScript files changed: a.md, b.md, c.md, … (1 more)\n  1 file changed outside the project: client/src/out.ts",
+		"diff against 123456789012 in client: 0 changed · used by 0 · tested by 0 files\n\nnotes\n  3 omitted (cap 30): 3 added\n  impact truncated for 6 symbols (A, B, C, D, E, …); reverse trace used\n  imports or top-level code changed in 4 files: w.ts, x.ts, y.ts, … (1 more)\n  4 non-TypeScript files changed: a.md, b.md, c.md, … (1 more)\n  1 file changed outside the project: client/src/out.ts",
 	);
 });
 
@@ -1012,3 +1012,9 @@ test("a Git that fails isn't read as a file the base doesn't have", async () => 
 		rmSync(bin, { recursive: true, force: true });
 	}
 }, 30_000);
+
+test("a base that doesn't exist is named in the error", async () => {
+	const f = fixture({ "client/src/a.ts": "export const a = 1;\n" });
+	const failed = runDiff(f.project, "no-such-branch", { json: false, color: false });
+	await expect(failed).rejects.toThrow("no-such-branch isn't a branch or commit in this repository");
+});

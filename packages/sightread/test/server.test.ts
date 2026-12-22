@@ -257,10 +257,10 @@ test("a symlinked state parent is never followed", () => {
 
 test("reuses one daemon for sequential callers", async () => {
 	const one = await connect(project(first.root));
-	const output = await one.query(lookup("greet"), { json: false });
+	const output = await one.query(lookup("greet"), { mode: "text" });
 	expect(output).toContain("greet  exported function  src/model.ts:1-1");
 	const two = await connect(project(first.root));
-	const warm = await two.query(lookup("greet"), { json: false });
+	const warm = await two.query(lookup("greet"), { mode: "text" });
 	expect(two.pid).toBe(one.pid);
 	expect(warm).toContain("greet  exported function  src/model.ts:1-1");
 }, 30_000);
@@ -326,7 +326,7 @@ test("refreshes source without restarting", async () => {
 		join(first.root, "src/model.ts"),
 		"export function greet() { return 1; }\nexport function freshSymbol() { return greet(); }\n",
 	);
-	const output = await one.query(lookup("freshSymbol"), { json: false });
+	const output = await one.query(lookup("freshSymbol"), { mode: "text" });
 	expect(output).toContain("freshSymbol  exported function  src/model.ts:2-2");
 	expect((await connect(project(first.root))).pid).toBe(one.pid);
 }, 30_000);

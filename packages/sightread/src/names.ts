@@ -117,21 +117,11 @@ export async function resolveNamesSettled(
 		),
 	];
 	if (!names.length) return requests.map(settle);
-	const qualifiedQueries = new Set(
-		names.flatMap((given) => {
-			const name = qualified(given)?.[1];
-			if (!name) return [];
-			const last = name.split(".").at(-1)!;
-			return [given, name, last, last.slice(0, 3)];
-		}),
-	);
 	const lookups = new Map<string, string[]>();
 	const lookUp = async (queries: string[]) => {
 		const wanted = [...new Set(queries)].filter((query) => !lookups.has(query));
 		if (!wanted.length) return;
-		const answers = await client.batch(
-			wanted.map((query) => ({ type: "lookup", query, limit: qualifiedQueries.has(query) ? 200 : 10 })),
-		);
+		const answers = await client.batch(wanted.map((query) => ({ type: "lookup", query, limit: 200 })));
 		for (const [index, query] of wanted.entries()) lookups.set(query, handlesIn(answers[index].value));
 	};
 	const hitsFor = (query: string) => lookups.get(query) ?? [];

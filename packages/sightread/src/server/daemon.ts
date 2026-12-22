@@ -4,12 +4,12 @@ import { createServer, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { join, relative, sep } from "node:path";
 import { runDiff } from "../diff/index.ts";
-import { nestedProjects, projectFiles, type Project } from "../project.ts";
+import { nestedProjects, type Project } from "../project.ts";
 import { createPaths } from "../paths.ts";
 import { runQuery } from "../query.ts";
 import { createRangeIndex } from "../ranges.ts";
 import { createReferenceIndex } from "../references.ts";
-import { RequestError, startGraphClient } from "../upstream.ts";
+import { startGraphClient } from "../upstream.ts";
 import { holdLock } from "./lock.ts";
 import { serverPaths } from "./paths.ts";
 import { projectSignature } from "./signature.ts";
@@ -52,7 +52,6 @@ export async function runDaemon(project: Project): Promise<void> {
 	const client = await startGraphClient(project, { stderr: 2, cacheDirectory: join(paths.directory, "ttsc-cache") });
 	// The graph covers sibling packages in the same repository, so their ranges are read too.
 	const ranges = createRangeIndex(project.root, { within: createPaths(project.root).repository });
-	const fileCount = projectFiles(project).then((files) => files.size);
 	const references = createReferenceIndex(project);
 	const nested = nestedProjects(project);
 	let lastUsed = Date.now();
@@ -150,14 +149,13 @@ export async function runDaemon(project: Project): Promise<void> {
 							references,
 							root: project.root,
 							tsconfig: relative(project.root, project.tsconfig).replaceAll(sep, "/"),
-							projectFileCount: await fileCount,
 							nestedProjects: nested
 								.map((directory) => relative(message.cwd ?? project.root, directory).replaceAll(sep, "/"))
 								.slice(0, 5),
 						},
 						message.requests ?? [],
 						{
-							mode: message.mode ?? (message.json ? "json" : "text"),
+							mode: message.mode,
 							in: message.in,
 							color: message.color,
 						},
@@ -181,9 +179,7 @@ export async function runDaemon(project: Project): Promise<void> {
 			if (!socket.destroyed) socket.end(`${JSON.stringify({ value })}\n`);
 		} catch (error) {
 			if (!socket.destroyed)
-				socket.end(
-					`${JSON.stringify({ error: error instanceof Error ? error.message : String(error), full: error instanceof RequestError })}\n`,
-				);
+				socket.end(`${JSON.stringify({ error: error instanceof Error ? error.message : String(error) })}\n`);
 		} finally {
 			active--;
 			if (active === 0) finishActive?.();
