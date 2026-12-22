@@ -19,7 +19,7 @@ import {
 import { fromHandle, toHandle, type GraphNode, type GraphResult } from "./model.ts";
 import type { PathMapper } from "./paths.ts";
 import { APIExitError, closeAPI, processOf, untilExit } from "./api.ts";
-import { configFiles, sourceFileNames, type ParsedConfig, type Project } from "./project.ts";
+import { configFiles, pickConfig, sourceFileNames, type ParsedConfig, type Project } from "./project.ts";
 import {
 	graphKind,
 	indexDeclarations,
@@ -41,6 +41,8 @@ export interface ReferenceIndex {
 	 * program may not know exist yet, such as one created after the import that names it.
 	 */
 	program(candidates: string[]): Promise<{ files: Set<string>; options: ParsedConfig["options"] }>;
+	/** Choose between configs as {@link pickConfig} does, without loading the project. */
+	choose(leaves: string[], cwd: string): Promise<string>;
 	close(): Promise<void>;
 }
 
@@ -369,6 +371,7 @@ export function createReferenceIndex(project: Project): ReferenceIndex {
 				await refresh();
 				return { files: loaded, options };
 			}),
+		choose: (leaves, cwd) => serially(() => pickConfig(leaves, cwd, (file) => api.parseConfigFile(file))),
 		reexport: (file, name) =>
 			serially(async () => {
 				const active = await refresh();

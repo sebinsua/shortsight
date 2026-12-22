@@ -1,6 +1,5 @@
 // Open the background graph server as a small library interface.
-import { findProject } from "./project.ts";
-import { connect } from "./server/client.ts";
+import { connect, locateProject } from "./server/client.ts";
 import type { GraphResult } from "./model.ts";
 
 export { type GraphResult, type GraphNode, type GraphEdge } from "./model.ts";
@@ -11,7 +10,7 @@ export async function openGraph(options: { cwd: string }): Promise<{
 	query(requests: Record<string, unknown>[]): Promise<GraphResult[]>;
 	close(): Promise<void>;
 }> {
-	const server = await connect(await findProject(options.cwd));
+	const server = await connect(await locateProject(options.cwd));
 	let closed = false;
 	async function query(request: Record<string, unknown>): Promise<GraphResult>;
 	async function query(requests: Record<string, unknown>[]): Promise<GraphResult[]>;

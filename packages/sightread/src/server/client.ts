@@ -1,9 +1,10 @@
 // Find or start a project daemon and exchange one JSON message per socket connection.
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { open, readdir } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { join } from "node:path";
-import type { Project } from "../project.ts";
+import { findProject, type Project } from "../project.ts";
 import { scriptExtension } from "../runtime.ts";
 import type { RequestType } from "../upstream.ts";
 import { lockHeld, withStartLock } from "./lock.ts";
@@ -180,7 +181,7 @@ async function answer(paths: ServerPaths, signature: string, child?: ChildProces
 		const live = await ping(paths);
 		if (live?.signature === signature) return live;
 		if (!(await lockHeld(paths.lock)) && (!child || exited(child))) return undefined;
-		await pause(100);
+		await pause(25);
 	}
 	return undefined;
 }
@@ -237,6 +238,24 @@ function connection(project: Project, live: Ping, paths: ServerPaths): ServerCon
 		diff: (base, options) => retry<string>({ type: "diff", base, ...options }, 600_000),
 		requestTypes: () => retry<RequestType[]>({ type: "help" }),
 	};
+}
+
+// About what starting TypeScript here takes, so asking a busy server costs little.
+const CHOOSE_TIMEOUT = 60;
+
+/** As `findProject`, but where a solution's configs need TypeScript to choose between, a running server chooses. */
+export function locateProject(directory: string): Promise<Project> {
+	return findProject(directory, (root, leaves, cwd) =>
+		Promise.any(
+			leaves.map(async (tsconfig) => {
+				const project = { root, tsconfig };
+				const { socket } = serverPaths(project);
+				if (!existsSync(socket)) throw new Error("no server");
+				const signature = await projectSignature(project);
+				return (await exchange(socket, { type: "choose", signature, leaves, cwd }, CHOOSE_TIMEOUT)) as string;
+			}),
+		).catch(() => undefined),
+	);
 }
 
 /** Find a live server with the current signature, or start one. */

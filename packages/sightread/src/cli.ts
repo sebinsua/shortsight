@@ -7,6 +7,7 @@ import { DiscoveryError, findProject, type Project } from "./project.ts";
 import {
 	connect,
 	listServers,
+	locateProject,
 	onServerStart,
 	ServerRequestError,
 	stopAllServers,
@@ -46,7 +47,7 @@ async function showHelp(cwd: string): Promise<string> {
 	let temporary: string | undefined;
 	let project: Project;
 	try {
-		project = await findProject(cwd);
+		project = await locateProject(cwd);
 	} catch {
 		temporary = await mkdtemp(join(tmpdir(), "sightread-help-"));
 		await writeFile(join(temporary, "tsconfig.json"), "{}");
@@ -97,7 +98,7 @@ async function query(
 	mode: "text" | "json" | "raw",
 	within?: string,
 ): Promise<string> {
-	const project = await findProject(cwd);
+	const project = await locateProject(cwd);
 	const output = await (
 		await connect(project)
 	).query(requests, {
@@ -159,12 +160,13 @@ async function main(args: string[]): Promise<string> {
 		(positionals.length === 1 || (positionals.length === 2 && positionals[1] === "--all"))
 	) {
 		if (positionals[1] === "--all") await stopAllServers();
+		// Without asking the server which project this is: it may be stopped because it no longer answers.
 		else await stopServer(await findProject(cwd));
 		return "stopped";
 	}
 	if (positionals[0] === "diff") {
 		if (positionals.length > 2 || raw || within) throw new Error("usage: sightread [--cwd DIR] [--json] diff [base]");
-		return (await connect(await findProject(cwd))).diff(positionals[1], {
+		return (await connect(await locateProject(cwd))).diff(positionals[1], {
 			json,
 			color: !json && !!process.stdout.isTTY && process.env.NO_COLOR === undefined,
 		});

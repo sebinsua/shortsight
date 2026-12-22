@@ -14,6 +14,9 @@ export interface Project {
 	tsconfig: string;
 }
 
+/** Has something with TypeScript already running make {@link pickConfig}'s choice, or answers undefined. */
+export type AskConfig = (root: string, leaves: string[], cwd: string) => Promise<string | undefined>;
+
 export class DiscoveryError extends Error {}
 
 const skipped = new Set([".llm-ephemeral", "node_modules", ".bare", ".git", "dist", "build"]);
@@ -112,7 +115,7 @@ function configReferences(file: string): string[] {
  * source files include the current directory; at the root, where none does, it's the one with the
  * most TypeScript source files.
  */
-async function chosenConfig(solution: string, cwd: string): Promise<string> {
+async function chosenConfig(solution: string, cwd: string, ask?: AskConfig): Promise<string> {
 	const seen = new Set<string>();
 	const leaves: string[] = [];
 	function visit(file: string) {
@@ -123,29 +126,39 @@ async function chosenConfig(solution: string, cwd: string): Promise<string> {
 		else for (const reference of references) visit(reference);
 	}
 	visit(solution);
-	if (leaves.length === 1) return leaves[0];
+	if (leaves.length < 2) return leaves[0] ?? solution;
+	const asked = await ask?.(dirname(solution), leaves, cwd);
+	if (asked) return asked;
 	const api = await startAPI(dirname(solution));
 	try {
-		let best = solution;
-		let bestContains = false;
-		let bestCount = -1;
-		for (const file of leaves) {
-			const parsed = await untilExit(api, api.parseConfigFile(file));
-			const files = parsed.fileNames.filter(isSource);
-			const contains = files.some((name) => {
-				const path = relative(cwd, name);
-				return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
-			});
-			if ((contains && !bestContains) || (contains === bestContains && files.length > bestCount)) {
-				best = file;
-				bestContains = contains;
-				bestCount = files.length;
-			}
-		}
-		return best;
+		return await pickConfig(leaves, cwd, (file) => untilExit(api, api.parseConfigFile(file)));
 	} finally {
 		await closeAPI(api);
 	}
+}
+
+/** The config, of several a solution references, whose files include `cwd`, or else the one with the most. */
+export async function pickConfig(
+	leaves: string[],
+	cwd: string,
+	parse: (file: string) => Promise<ParsedConfig>,
+): Promise<string> {
+	let best = leaves[0];
+	let bestContains = false;
+	let bestCount = -1;
+	for (const file of leaves) {
+		const files = (await parse(file)).fileNames.filter(isSource);
+		const contains = files.some((name) => {
+			const path = relative(cwd, name);
+			return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+		});
+		if ((contains && !bestContains) || (contains === bestContains && files.length > bestCount)) {
+			best = file;
+			bestContains = contains;
+			bestCount = files.length;
+		}
+	}
+	return best;
 }
 
 function suggestion(start: string, candidate: string): string {
@@ -154,7 +167,7 @@ function suggestion(start: string, candidate: string): string {
 }
 
 /** Walk up from `start` to the nearest tsconfig.json; otherwise search below for suggestions. */
-export async function findProject(start: string): Promise<Project> {
+export async function findProject(start: string, ask?: AskConfig): Promise<Project> {
 	const initial = resolve(start);
 	let directory = initial;
 	while (true) {
@@ -162,7 +175,7 @@ export async function findProject(start: string): Promise<Project> {
 			const solution = join(directory, "tsconfig.json");
 			return {
 				root: directory,
-				tsconfig: configReferences(solution).length ? await chosenConfig(solution, initial) : solution,
+				tsconfig: configReferences(solution).length ? await chosenConfig(solution, initial, ask) : solution,
 			};
 		}
 		const parent = dirname(directory);

@@ -14,8 +14,11 @@ import { holdLock } from "./lock.ts";
 import { serverPaths } from "./paths.ts";
 import { projectSignature } from "./signature.ts";
 
+// Messages that don't count as using the server, so it still stops when idle.
+const unused = new Set(["ping", "stop", "choose"]);
+
 interface Message {
-	type: "ping" | "stop" | "help" | "query" | "diff";
+	type: "ping" | "stop" | "help" | "query" | "diff" | "choose";
 	requests?: Record<string, unknown>[];
 	json?: boolean;
 	mode?: "text" | "json" | "raw";
@@ -23,6 +26,8 @@ interface Message {
 	color?: boolean;
 	cwd?: string;
 	base?: string;
+	signature?: string;
+	leaves?: string[];
 	quietOnly?: boolean;
 }
 
@@ -108,7 +113,7 @@ export async function runDaemon(project: Project): Promise<void> {
 		let stop = false;
 		try {
 			const message = JSON.parse(raw) as Message;
-			if (message.type !== "ping" && message.type !== "stop") lastUsed = Date.now();
+			if (!unused.has(message.type)) lastUsed = Date.now();
 			let value: unknown;
 			switch (message.type) {
 				case "ping":
@@ -158,6 +163,11 @@ export async function runDaemon(project: Project): Promise<void> {
 						},
 					);
 					break;
+				case "choose":
+					// Another version of sightread or TypeScript may choose differently.
+					if (message.signature !== signature) throw new Error("server is out of date");
+					value = await references.choose(message.leaves ?? [], message.cwd ?? project.root);
+					break;
 				case "diff":
 					value = await runDiff({ project, client, ranges, references }, message.base, {
 						json: message.json === true,
@@ -167,7 +177,7 @@ export async function runDaemon(project: Project): Promise<void> {
 				default:
 					throw new Error("unknown server message");
 			}
-			if (message.type !== "ping" && message.type !== "stop") lastUsed = Date.now();
+			if (!unused.has(message.type)) lastUsed = Date.now();
 			if (!socket.destroyed) socket.end(`${JSON.stringify({ value })}\n`);
 		} catch (error) {
 			if (!socket.destroyed)

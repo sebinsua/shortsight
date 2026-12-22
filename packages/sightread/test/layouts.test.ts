@@ -4,7 +4,9 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { findProject } from "../src/project.ts";
-import { connect, stopServer } from "../src/server/client.ts";
+import { connect, exchange, locateProject, stopServer } from "../src/server/client.ts";
+import { serverPaths } from "../src/server/paths.ts";
+import { projectSignature } from "../src/server/signature.ts";
 
 const temporaryRoot = realpathSync("/tmp");
 const runtime = mkdtempSync(join(temporaryRoot, "sr-w11-r-"));
@@ -132,6 +134,24 @@ test("solution config in a monorepo subfolder keeps that root and selects by cwd
 	expect((await connect(await project(root))).pid).toBe(app.pid);
 	expect(command(root, '{"type":"lookup","query":"formatPrice"}').out).toContain("src/price.ts:1-1");
 	expect(command(join(root, "tools"), '{"type":"lookup","query":"buildTool"}').out).toContain("tools/build.ts:1-1");
+}, 30_000);
+
+test("a running server chooses the config TypeScript would, for the files there are now", async () => {
+	const root = join(directory(), "client");
+	vite(root);
+	const app = await project(root);
+	const server = await connect(app);
+	const tools = join(root, "tools");
+	const leaves = [join(root, "tsconfig.app.json"), join(root, "tsconfig.node.json")];
+	const choose = { type: "choose", signature: await projectSignature(app), leaves, cwd: tools };
+	expect(await exchange(serverPaths(app).socket, choose)).toBe(leaves[1]);
+	await expect(exchange(serverPaths(app).socket, { ...choose, signature: "older" })).rejects.toThrow("out of date");
+	expect(await locateProject(root)).toEqual(app);
+	expect(await locateProject(tools)).toEqual({ root, tsconfig: join(root, "tsconfig.node.json") });
+	for (const index of Array.from({ length: 9 }).keys())
+		put(root, `tools/more${index}.ts`, `export const more${index} = 1;\n`);
+	expect(await locateProject(root)).toEqual(await findProject(root));
+	expect((await connect(app)).pid).toBe(server.pid);
 }, 30_000);
 
 test("nested solution config resolves a directory reference", async () => {
